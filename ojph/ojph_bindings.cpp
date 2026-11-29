@@ -121,6 +121,39 @@ inline void aligned_free(void* p) {
 #endif
 }
 
+// The buffer read_j2c_fd_into reads a codestream into, kept for the thread's
+// next read: a fresh allocation of a few megabytes comes from the kernel as
+// new pages, a page fault for every 4 KB, which costs more than the read.
+// A buffer larger than read_buffer_keep_max is freed after its read.
+constexpr size_t read_buffer_keep_max = 64u << 20;
+
+struct read_buffer {
+  ui8* data = nullptr;
+  size_t size = 0;
+  ~read_buffer() { aligned_free(data); }
+};
+
+thread_local read_buffer kept_read_buffer;
+
+// A buffer of at least size bytes, given back with release_read_buffer.
+inline ui8* acquire_read_buffer(size_t size) {
+  read_buffer& kept = kept_read_buffer;
+  if (size <= kept.size)
+    return kept.data;
+  ui8* p = (ui8*)aligned_read_alloc(size);
+  if (p != nullptr && size <= read_buffer_keep_max) {
+    aligned_free(kept.data);
+    kept.data = p;
+    kept.size = size;
+  }
+  return p;
+}
+
+inline void release_read_buffer(ui8* p) {
+  if (p != kept_read_buffer.data)
+    aligned_free(p);
+}
+
 // pread the full [offset, offset+count) region (looping over short reads for a
 // regular fd). For an O_DIRECT fd the caller passes an aligned buf/count/offset
 // and we issue a single call, tolerating a short tail at EOF.
@@ -883,7 +916,7 @@ NB_MODULE(ojph_bindings, m) {
                                 ? round_up(bytes_to_read, OJPH_READ_ALIGN)
                                 : bytes_to_read;
                             ui8* dbuf =
-                                (ui8*)aligned_read_alloc(read_len + OJPH_READ_ALIGN);
+                                acquire_read_buffer(read_len + OJPH_READ_ALIGN);
                             if (!dbuf) {
                                 err = "read_j2c_fd_into: allocation failed";
                             } else {
@@ -914,7 +947,7 @@ NB_MODULE(ojph_bindings, m) {
                                     }
                                     cs2.close();
                                 }
-                                aligned_free(dbuf);
+                                release_read_buffer(dbuf);
                             }
                         }
                     }
