@@ -5,9 +5,10 @@ requires = ["setuptools>=42", "wheel", "nanobind>=2.2"]
 build-backend = "setuptools.build_meta"
 
 [tool.cibuildwheel]
-# Python 3.12, 3.13, 3.14, plus 3.14 free-threading. Free-threaded interpreters
-# are a standard build in cibuildwheel v4; the `cp314t-*` selector opts them in.
-build = ["cp312-*", "cp313-*", "cp314-*", "cp314t-*"]
+# Python 3.12, 3.13, 3.14 and 3.15, plus 3.14 and 3.15 free-threading.
+# Free-threaded interpreters are a standard build in cibuildwheel v4; the
+# `cp314t-*` and `cp315t-*` selectors opt them in.
+build = ["cp312-*", "cp313-*", "cp314-*", "cp314t-*", "cp315-*", "cp315t-*"]
 # We ship manylinux (glibc) wheels only; musllinux is not a requested target.
 # (PyPy/GraalPy are not enabled by default, so they need no explicit skip.)
 skip = ["*-musllinux*"]
@@ -33,7 +34,7 @@ test-command = "pytest tests"
 #  - Windows/ARM64: numpy may not ship a wheel;
 #  - macosx_x86_64: cross-compiled on Apple Silicon, so it'd need Rosetta.
 # The wheels themselves are still built and published for these targets.
-# Free-threaded (cp314t) wheels ARE tested: numpy ships cp314t wheels for every
+# Free-threaded (cp314t, cp315t) wheels ARE tested: numpy ships them for every
 # target we test on, and tests/test_free_threading.py is what proves the
 # extension keeps the GIL disabled rather than silently re-enabling it.
 test-skip = ["*-win_arm64", "*-macosx_x86_64"]

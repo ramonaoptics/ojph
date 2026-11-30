@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Wheels for Python 3.15, including free-threaded 3.15.
+
 ## [0.11.2] - 2026-11-29
 
 - Decoding is 1.4-1.8x faster and encoding 1.1x faster, with the vendored
