@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turn, and the reader stored the lines as if each component came whole.
   Files written by `imwrite` since 0.3.0 never use the colour transform and
   were read correctly.
+- `OJPHImageFile.shape` and `get_level_shape` of a file with an image offset
+  (`ojph_compress -image_offset`, Kakadu's `Sorigin`) gave the size of the
+  canvas, offset included, instead of the size of the image. A read into a
+  buffer of that shape failed. Files written by `imwrite` have no offset.
 
 ## [0.11.3] - 2026-11-29
 
