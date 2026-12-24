@@ -1,9 +1,11 @@
 import base64
+import os
 
 import numpy as np
 import pytest
 
 from ojph._imread import OJPHImageFile
+from ojph.ojph_bindings import peek_j2c_fd
 
 # A 9 x 13 RGB image, np.random.default_rng(0).integers(0, 256, (9, 13, 3),
 # np.uint8), written by OpenJPH's ojph_compress at an image offset:
@@ -47,3 +49,22 @@ def test_shape_of_an_image_with_an_offset(channel_order):
         file = OJPHImageFile.from_memory(codestream, channel_order=channel_order)
         assert file.get_level_shape(level) == level_shape
         assert file.read_image(level=level).shape == level_shape
+
+
+@pytest.mark.parametrize(('subsampling', 'expected'), [
+    (1, (2, 9, 13, 3, 5)),
+    (2, (2, 4, 6, 2, 3)),
+])
+def test_peek_reports_the_image_offset(tmp_path, subsampling, expected):
+    codestream = bytearray(IMAGE_OFFSET_CODESTREAM)
+    # XRsiz and YRsiz of component 0 in the SIZ marker segment.
+    codestream[43:45] = subsampling, subsampling
+    path = tmp_path / 'offset.j2c'
+    path.write_bytes(codestream)
+
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    try:
+        assert peek_j2c_fd(fd, 0, len(codestream)) == expected[:3]
+        assert peek_j2c_fd(fd, 0, len(codestream), image_offset=True) == expected
+    finally:
+        os.close(fd)

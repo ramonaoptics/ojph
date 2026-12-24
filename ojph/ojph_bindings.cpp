@@ -786,14 +786,20 @@ NB_MODULE(ojph_bindings, m) {
     // [offset, offset+nbytes) in an open file descriptor and return the
     // information a caller needs to size an output buffer:
     //   (num_decompositions, height, width)  -- full-resolution extent.
+    // With ``image_offset`` the tuple also ends with (y0, x0), the coordinates
+    // of the first sample of component 0: ceil(YOsiz / YRsiz) and
+    // ceil(XOsiz / XRsiz) (ISO/IEC 15444-1 Annex B). The standard places the
+    // samples of a resolution level by these coordinates, so level r has
+    // ceil((y0 + height) / 2^r) - ceil(y0 / 2^r) rows, and its sample k is at
+    // row 2^r * (ceil(y0 / 2^r) + k) - y0 of the image.
     // GIL-free apart from argument marshalling. Callers should cache the result
     // per (device, inode, offset); the codestream header never changes.
     // -----------------------------------------------------------------------
     m.def("peek_j2c_fd",
-        [](int fd, int64_t offset, int64_t nbytes, bool o_direct)
-            -> nb::tuple {
+        [](int fd, int64_t offset, int64_t nbytes, bool o_direct,
+           bool image_offset) -> nb::tuple {
             constexpr size_t PEEK = 65536;
-            ui32 nd = 0, h = 0, w = 0;
+            ui32 nd = 0, h = 0, w = 0, y0 = 0, x0 = 0;
             bool ok = false;
             {
                 nb::gil_scoped_release release;
@@ -813,6 +819,10 @@ NB_MODULE(ojph_bindings, m) {
                         param_siz siz = cs.access_siz();
                         h = siz.get_recon_height(0);
                         w = siz.get_recon_width(0);
+                        point origin = siz.get_image_offset();
+                        point step = siz.get_downsampling(0);
+                        y0 = ojph_div_ceil(origin.y, step.y);
+                        x0 = ojph_div_ceil(origin.x, step.x);
                         cs.close();
                         ok = true;
                     }
@@ -821,10 +831,12 @@ NB_MODULE(ojph_bindings, m) {
             }
             if (!ok)
                 throw nb::value_error("peek_j2c_fd: failed to read codestream header");
+            if (image_offset)
+                return nb::make_tuple(nd, h, w, y0, x0);
             return nb::make_tuple(nd, h, w);
         },
         nb::arg("fd"), nb::arg("offset"), nb::arg("nbytes"),
-        nb::arg("o_direct") = false);
+        nb::arg("o_direct") = false, nb::arg("image_offset") = false);
 
     // -----------------------------------------------------------------------
     // read_j2c_fd_into: the whole reduced-resolution read for one codestream,
@@ -838,7 +850,7 @@ NB_MODULE(ojph_bindings, m) {
     // so the caller's O_DIRECT fast path is preserved.
     //
     // ``out`` must be a pre-allocated C-contiguous 2D array at the level shape
-    // (use peek_j2c_fd + get_level_shape math, cached per file). Returns the
+    // (use peek_j2c_fd with image_offset, cached per file). Returns the
     // decoded (height, width). Single-component uint8/uint16/int8/int16.
     // -----------------------------------------------------------------------
     m.def("read_j2c_fd_into",
