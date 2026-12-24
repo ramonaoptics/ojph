@@ -367,6 +367,20 @@ class OJPHImageFile:
 
         height = siz.get_recon_height(0)
         width = siz.get_recon_width(0)
+        for component in range(1, self._num_components):
+            component_shape = (
+                siz.get_recon_height(component),
+                siz.get_recon_width(component),
+            )
+            if component_shape != (height, width):
+                # The components are returned as one array, and asking the
+                # codestream for a line a component does not have never
+                # returns.
+                raise ValueError(
+                    f"Component {component} has shape {component_shape} and "
+                    f"component 0 has shape {(height, width)}. Components of "
+                    "different sizes (subsampled components) are not supported."
+                )
         self._codestream.create()
 
         if self._num_components == 1:

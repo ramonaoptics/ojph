@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`ojph_compress -image_offset`, Kakadu's `Sorigin`) gave the size of the
   canvas, offset included, instead of the size of the image. A read into a
   buffer of that shape failed. Files written by `imwrite` have no offset.
+- Reading a file whose components differ in size (subsampled components,
+  `ojph_compress -downsamp`) never returned when only the heights differed,
+  and failed with "Line size mismatch" after decoding otherwise. `read_image`
+  now raises a `ValueError` that names the two shapes before it decodes.
+  Files written by `imwrite` have components of one size.
 
 ## [0.11.3] - 2026-11-29
 
