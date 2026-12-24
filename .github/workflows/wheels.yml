@@ -139,27 +139,25 @@ jobs:
           name: cibw-sdist
           path: dist/*.tar.gz
 
-  publish:
-    name: Publish to PyPI
-    needs: [build_wheels, build_sdist]
+  github_release:
+    name: GitHub Release with the sdist
+    # The release and its sdist do not wait for the wheels. A wheel job that
+    # GitHub never starts (the macOS runners can be short) then holds back
+    # PyPI only, and a packager can build from the sdist attached here:
+    # https://github.com/ramonaoptics/ojph/releases/download/X.Y.Z/ojph-X.Y.Z.tar.gz
+    # Unlike the tag's source archive, the sdist carries its version and its
+    # checksum never changes.
+    needs: [build_sdist]
     runs-on: ubuntu-latest
-    # Only on version-tag pushes. The `on.push.tags` filter already restricts
-    # this to X.Y.Z / X.Y.ZrcN tags, so any tag reaching here is publishable.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
-      # pypa/gh-action-pypi-publish generates PEP 740 attestations by default,
-      # which requires an OIDC token. Without this the publish fails with
-      # "OIDC token retrieval failed ... the ACTIONS_ID_TOKEN_REQUEST_TOKEN
-      # environment variable was unset". Also enables Trusted Publishing.
-      id-token: write
-      # Needed to create/update the GitHub Release for the tag.
+      # Needed to create the GitHub Release for the tag.
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: cibw-*
+          name: cibw-sdist
           path: dist
-          merge-multiple: true
 
       - name: Classify tag (release vs release candidate)
         id: classify
@@ -174,6 +172,40 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # Mark release candidates (rc tags) as GitHub pre-releases.
+          prerelease: ${{ steps.classify.outputs.prerelease }}
+          files: dist/*.tar.gz
+          fail_on_unmatched_files: true
+          # A re-run of the whole workflow builds the sdist again, with other
+          # bytes. Keep the first one: its checksum is in use downstream.
+          overwrite_files: false
+          generate_release_notes: true
+
+  publish:
+    name: Publish to PyPI
+    needs: [build_wheels, build_sdist, github_release]
+    runs-on: ubuntu-latest
+    # Only on version-tag pushes. The `on.push.tags` filter already restricts
+    # this to X.Y.Z / X.Y.ZrcN tags, so any tag reaching here is publishable.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    permissions:
+      # pypa/gh-action-pypi-publish generates PEP 740 attestations by default,
+      # which requires an OIDC token. Without this the publish fails with
+      # "OIDC token retrieval failed ... the ACTIONS_ID_TOKEN_REQUEST_TOKEN
+      # environment variable was unset". Also enables Trusted Publishing.
+      id-token: write
+      # Needed to add the wheels to the GitHub Release for the tag.
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cibw-*
+          path: dist
+          merge-multiple: true
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -181,11 +213,8 @@ jobs:
           password: ${{ secrets.PYPI_API_TOKEN }}
           print-hash: true
 
-      - name: Create GitHub Release
+      - name: Add the wheels to the GitHub Release
+        # The release exists already, with the sdist (job github_release).
         uses: softprops/action-gh-release@v2
         with:
-          # Mark release candidates (rc tags) as GitHub pre-releases.
-          prerelease: ${{ steps.classify.outputs.prerelease }}
-          # Attach the built wheels and sdist to the release.
-          files: dist/*
-          generate_release_notes: true
+          files: dist/*.whl

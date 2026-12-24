@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Each GitHub release now has the sdist attached as soon as the tag is
+  pushed, before the wheels are built and uploaded to PyPI.
+- A source archive of a tag (GitHub's "Source code" download) reports the
+  tag as its version instead of `unknown`.
+
 ## [0.11.4] - 2026-12-24
 
 - Reading a file written with the colour transform (`ojph_compress
