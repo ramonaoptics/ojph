@@ -132,9 +132,12 @@ def get_version_from_git_archive(version_info):
         # variables not expanded during 'git archive'
         return None
 
-    VTAG = "tag: v"
+    # This project's tags are bare versions ("0.11.4"); a leading "v" is
+    # accepted too. Other tags are not versions.
+    TAG = "tag: "
     refs = set(r.strip() for r in refnames.split(","))
-    version_tags = set(r[len(VTAG) :] for r in refs if r.startswith(VTAG))
+    tags = set(r[len(TAG) :].lstrip("v") for r in refs if r.startswith(TAG))
+    version_tags = set(t for t in tags if t[:1].isdigit())
     if version_tags:
         release, *_ = sorted(version_tags)  # prefer e.g. "2.0" over "2.0rc1"
         return Version(release, dev=None, labels=None)
