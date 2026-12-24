@@ -644,22 +644,30 @@ NB_MODULE(ojph_bindings, m) {
                  }
                  {
                      nb::gil_scoped_release release;
-                     for (ui32 c = 0; c < num_components && !err; ++c) {
-                         char* component_base = static_cast<char*>(output.data());
-                         if (num_components > 1)
-                             component_base += c * component_stride;
-
-                         line_buf* first_line = self.pull(c);
-                         size_t line_size = first_line->size;
+                     // The codestream chooses the order of the lines: one
+                     // component after the other, or, with a colour
+                     // transform, one line of each component in turn. pull
+                     // reports the component of each line it returns.
+                     char* base = static_cast<char*>(output.data());
+                     std::vector<size_t> next_row(num_components, 0);
+                     size_t line_count = (size_t)num_components * height;
+                     for (size_t pulled = 0; pulled < line_count; ++pulled) {
+                         ui32 c = 0;
+                         line_buf* line = self.pull(c);
+                         if (c >= num_components || next_row[c] >= height) {
+                             err = "Unexpected component order";
+                             break;
+                         }
+                         size_t line_size = line->size;
                          if (line_size != width) {
                              err = "Line size mismatch";
                              break;
                          }
-
-                         for (size_t h = 0; h < height; ++h) {
-                             line_buf* line = (h == 0) ? first_line : self.pull(c);
+                         {
                              si32* line_data = line->i32;
-                             char* out_row_start = component_base + h * row_stride;
+                             char* out_row_start = base + next_row[c]++ * row_stride;
+                             if (num_components > 1)
+                                 out_row_start += c * component_stride;
 
                              if (element_size == 1) {
                                  if (is_unsigned)

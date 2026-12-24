@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.4] - 2026-12-24
+
+- Reading a file written with the colour transform (`ojph_compress
+  -colour_trans true`, and what Kakadu writes for an RGB image by default)
+  returned wrong pixels: the decoder hands such a file back one line of each component in
+  turn, and the reader stored the lines as if each component came whole.
+  Files written by `imwrite` since 0.3.0 never use the colour transform and
+  were read correctly.
+- `OJPHImageFile.shape` and `get_level_shape` of a file with an image offset
+  (`ojph_compress -image_offset`, Kakadu's `Sorigin`) gave the size of the
+  canvas, offset included, instead of the size of the image. A read into a
+  buffer of that shape failed. Files written by `imwrite` have no offset.
+- Reading a file whose components differ in size (subsampled components,
+  `ojph_compress -downsamp`) never returned when only the heights differed,
+  and failed with "Line size mismatch" after decoding otherwise. `read_image`
+  now raises a `ValueError` that names the two shapes before it decodes.
+  Files written by `imwrite` have components of one size.
+
 ## [0.11.3] - 2026-11-29
 
 - Wheels for Python 3.15, including free-threaded 3.15.

@@ -142,6 +142,7 @@ class OJPHImageFile:
 
         siz = self._codestream.access_siz()
         extents = siz.get_image_extent()
+        image_offset = siz.get_image_offset()
         num_components = siz.get_num_components()
 
         self._is_planar = self._codestream.is_planar()
@@ -159,7 +160,8 @@ class OJPHImageFile:
             else:
                 self._channel_order = 'HWC' if self._is_planar else 'CHW'
 
-        self._shape = extents.y, extents.x
+        self._image_offset = image_offset.y, image_offset.x
+        self._shape = extents.y - image_offset.y, extents.x - image_offset.x
         if self._num_components > 1:
             if self._channel_order == "HWC":
                 self._shape = self._shape + (self._num_components,)
@@ -204,6 +206,7 @@ class OJPHImageFile:
 
         siz = instance._codestream.access_siz()
         extents = siz.get_image_extent()
+        image_offset = siz.get_image_offset()
         num_components = siz.get_num_components()
 
         instance._is_planar = instance._codestream.is_planar()
@@ -221,7 +224,8 @@ class OJPHImageFile:
             else:
                 instance._channel_order = 'HWC' if instance._is_planar else 'CHW'
 
-        instance._shape = extents.y, extents.x
+        instance._image_offset = image_offset.y, image_offset.x
+        instance._shape = extents.y - image_offset.y, extents.x - image_offset.x
         if instance._num_components > 1:
             if instance._channel_order == "HWC":
                 instance._shape = instance._shape + (instance._num_components,)
@@ -297,10 +301,12 @@ class OJPHImageFile:
         if level == 0:
             return self._shape
 
-        # JPEG2000 DWT uses ceiling division for level dimensions:
-        # dim_at_level = ceil(dim_at_level0 / 2^level)
+        # JPEG2000 DWT uses ceiling division of the canvas coordinates:
+        # dim_at_level = ceil((offset + dim) / 2^level) - ceil(offset / 2^level)
+        # which is ceil(dim / 2^level) for an image without an offset.
         # In Python: ceil(a/b) = -(-a // b)
         divisor = 1 << level  # 2^level
+        offset_y, offset_x = self._image_offset
 
         # Get base height/width from shape (accounting for channel position)
         if self._num_components == 1:
@@ -310,8 +316,8 @@ class OJPHImageFile:
         else:
             height, width, _ = self._shape
 
-        level_height = -(-height // divisor)
-        level_width = -(-width // divisor)
+        level_height = -(-(offset_y + height) // divisor) - -(-offset_y // divisor)
+        level_width = -(-(offset_x + width) // divisor) - -(-offset_x // divisor)
 
         if self._num_components == 1:
             return (level_height, level_width)
@@ -361,6 +367,20 @@ class OJPHImageFile:
 
         height = siz.get_recon_height(0)
         width = siz.get_recon_width(0)
+        for component in range(1, self._num_components):
+            component_shape = (
+                siz.get_recon_height(component),
+                siz.get_recon_width(component),
+            )
+            if component_shape != (height, width):
+                # The components are returned as one array, and asking the
+                # codestream for a line a component does not have never
+                # returns.
+                raise ValueError(
+                    f"Component {component} has shape {component_shape} and "
+                    f"component 0 has shape {(height, width)}. Components of "
+                    "different sizes (subsampled components) are not supported."
+                )
         self._codestream.create()
 
         if self._num_components == 1:
