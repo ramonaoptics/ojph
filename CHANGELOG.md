@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Reading a file written with the colour transform (`ojph_compress
+  -colour_trans true`, and what Kakadu writes for an RGB image by default)
+  returned wrong pixels: the decoder hands such a file back one line of each component in
+  turn, and the reader stored the lines as if each component came whole.
+  Files written by `imwrite` since 0.3.0 never use the colour transform and
+  were read correctly.
+
 ## [0.11.3] - 2026-11-29
 
 - Wheels for Python 3.15, including free-threaded 3.15.
