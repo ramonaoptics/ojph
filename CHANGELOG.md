@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     standard, and some files are a few bytes smaller.
   - The magnitude bound in the CAP marker segment (ISO/IEC 15444-15, A.3.7)
     could be too small when `qstep` was very fine.
+- `peek_j2c_fd` takes `image_offset=True` to also return `y0, x0`, the
+  coordinates of the first sample of component 0. ISO/IEC 15444-1 defines the
+  size and the sample positions of each resolution level from these
+  coordinates, so the height and width alone do not determine them for a file
+  with an image offset. The default return value is unchanged.
 
 ## [0.11.5] - 2026-12-24
 
