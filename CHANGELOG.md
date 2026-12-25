@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- `peek_j2c_fd` takes `image_offset=True` to also return `y0, x0`, the
+  coordinates of the first sample of component 0. ISO/IEC 15444-1 defines the
+  size and the sample positions of each resolution level from these
+  coordinates, so the height and width alone do not determine them for a file
+  with an image offset. The default return value is unchanged.
+
 ## [0.11.5] - 2026-12-24
 
 - Each GitHub release now has the sdist attached as soon as the tag is
