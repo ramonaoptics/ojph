@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Three fixes in the encoder, with the vendored OpenJPH fork 1.2.3. Decoding
+  is unchanged.
+  - A `qstep` too fine for the file format, such as `2**-16` with 15
+    decompositions, wrote a file with wrong pixels or one that could not be
+    read, and a `qstep` of 0 never returned. The encoder now uses the finest
+    step that fits.
+  - The packet headers of some images did not follow ISO/IEC 15444-1,
+    B.10.2. Their pixels were read correctly. The headers now follow the
+    standard, and some files are a few bytes smaller.
+  - The magnitude bound in the CAP marker segment (ISO/IEC 15444-15, A.3.7)
+    could be too small when `qstep` was very fine.
+
 ## [0.11.5] - 2026-12-24
 
 - Each GitHub release now has the sdist attached as soon as the tag is
