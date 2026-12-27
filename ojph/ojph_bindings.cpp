@@ -280,6 +280,46 @@ inline size_t tlm_bytes_to_read(const ui8* buf, size_t header_size,
   return header_size + cum;
 }
 
+// True when the tile-parts in buf[header_size - 2, size - 2), the ones that
+// tlm_bytes_to_read chose, are the first ``count`` of tile 0 and none is empty.
+//
+// The number of tile-parts does not tell where the tile is divided. But a
+// tile-part holds whole packets, so ``count`` tile-parts that are not empty
+// hold at least ``count`` packets. With one precinct in each of the lowest
+// ``count`` resolutions, one layer, one component and a progression that goes
+// through the resolutions first, those packets hold these resolutions. With
+// more precincts the division at resolutions is still assumed.
+inline bool tile_parts_hold_level(const ui8* buf, size_t header_size,
+                                  size_t size, size_t count) {
+  size_t pos = header_size - 2, end = size - 2;
+  for (size_t i = 0; i < count; ++i) {
+    // SOT, Lsot, Isot, Psot, TPsot, TNsot (ISO/IEC 15444-1, A.4.2), then SOD.
+    if (end - pos < 14)
+      return false;
+    const ui8* p = buf + pos;
+    size_t Psot = ((size_t)p[6] << 24) | ((size_t)p[7] << 16)
+                | ((size_t)p[8] << 8) | p[9];
+    if (p[0] != 0xFF || p[1] != 0x90 || p[4] != 0 || p[5] != 0 || p[10] != i
+        || Psot > end - pos)
+      return false;
+    // Other marker segments can come before SOD.
+    size_t head = 12;
+    while (true) {
+      if (head + 2 > Psot || p[head] != 0xFF)
+        return false;
+      if (p[head + 1] == 0x93)
+        break;
+      if (head + 4 > Psot)
+        return false;
+      head += 2 + (((size_t)p[head + 2] << 8) | p[head + 3]);
+    }
+    if (head + 2 >= Psot)
+      return false;  // no packet
+    pos += Psot;
+  }
+  return pos == end;
+}
+
 // True when codestream::pull_into can write a row straight into the output:
 // contiguous columns, and either no clipping or the clipping that pull_into's
 // saturation to the output type already applies.
@@ -951,6 +991,10 @@ NB_MODULE(ojph_bindings, m) {
     // file is not read. It is never written to, so threads can share it. When
     // it does not hold the whole main header it is ignored.
     //
+    // A codestream with one tile and num_decompositions + 1 tile-parts is taken
+    // to be divided at resolutions. A division elsewhere is found out, and the
+    // codestream read whole, except when a resolution has several precincts.
+    //
     // ``out`` must be a pre-allocated C-contiguous 2D array at the level shape
     // (use peek_j2c_fd with image_offset, cached per file). Returns the
     // decoded (height, width). Single-component uint8/uint16/int8/int16.
@@ -1022,10 +1066,19 @@ NB_MODULE(ojph_bindings, m) {
                     size_t header_size = (size_t)mf.tell();
                     // The bytes of a level come first in each tile, not in
                     // the codestream, so several tiles are read whole.
+                    // So are the progressions that go through positions or
+                    // components first: PCRL (3) and CPRL (4), A.6.1.
                     size_t bytes_to_read = has_several_tiles(cs.access_siz())
+                            || cs.access_cod().get_progression_order() > 2
                         ? 0 : tlm_bytes_to_read(first, header_size, nd, level);
                     if (bytes_to_read == 0 || bytes_to_read > cap)
                         bytes_to_read = cap;  // read it whole
+                    // Checked once the tile-parts are in memory.
+                    size_t num_tile_parts = (size_t)nd + 1 - (size_t)level;
+                    if (bytes_to_read < cap && bytes_to_read <= have
+                        && !tile_parts_hold_level(first, header_size,
+                                                  bytes_to_read, num_tile_parts))
+                        bytes_to_read = cap;
 
                     if (bytes_to_read <= have) {
                         // Fast path: the needed bytes are already in memory.
@@ -1063,41 +1116,53 @@ NB_MODULE(ojph_bindings, m) {
                         // needs into a fresh buffer, then decode.
                         cs.close();
                         buf.reset();
-                        size_t read_len = o_direct
-                            ? round_up(bytes_to_read, OJPH_READ_ALIGN)
-                            : bytes_to_read;
-                        acquired_buffer dbuf(
-                            acquire_read_buffer(read_len + OJPH_READ_ALIGN));
-                        if (!dbuf) {
-                            err = "read_j2c_fd_into: allocation failed";
-                        } else {
+                        acquired_buffer dbuf;
+                        auto read_extent = [&]() {
+                            size_t read_len = o_direct
+                                ? round_up(bytes_to_read, OJPH_READ_ALIGN)
+                                : bytes_to_read;
+                            dbuf.reset();
+                            dbuf.reset(
+                                acquire_read_buffer(read_len + OJPH_READ_ALIGN));
+                            if (!dbuf) {
+                                err = "read_j2c_fd_into: allocation failed";
+                                return;
+                            }
                             int64_t g2 = pread_region(fd, dbuf.get(), read_len,
                                                       offset, o_direct);
-                            if (g2 < (int64_t)bytes_to_read) {
+                            if (g2 < (int64_t)bytes_to_read)
                                 err = "read_j2c_fd_into: short read";
-                            } else {
-                                dbuf[bytes_to_read - 2] = 0xFF;
-                                dbuf[bytes_to_read - 1] = 0xD9;
-                                mem_infile mf2;
-                                mf2.open(dbuf.get(), bytes_to_read);
-                                codestream cs2;
-                                cs2.read_headers(&mf2);
-                                cs2.restrict_input_resolution((ui32)level,
-                                                              (ui32)level);
-                                param_siz siz = cs2.access_siz();
-                                h = siz.get_recon_height(0);
-                                w = siz.get_recon_width(0);
-                                if ((size_t)h != out_rows || (size_t)w != out_cols)
-                                    err = "out shape does not match decoded level shape";
-                                else {
-                                    cs2.create();
-                                    pull_single_component_into(
-                                        cs2, out_ptr, out_rows, out_cols,
-                                        row_stride, element_size, is_unsigned,
-                                        do_clip, min_val, max_val);
-                                }
-                                cs2.close();
+                        };
+                        read_extent();
+                        if (!err && bytes_to_read < cap
+                            && !tile_parts_hold_level(dbuf.get(), header_size,
+                                                      bytes_to_read,
+                                                      num_tile_parts)) {
+                            bytes_to_read = cap;
+                            read_extent();
+                        }
+                        if (!err) {
+                            dbuf[bytes_to_read - 2] = 0xFF;
+                            dbuf[bytes_to_read - 1] = 0xD9;
+                            mem_infile mf2;
+                            mf2.open(dbuf.get(), bytes_to_read);
+                            codestream cs2;
+                            cs2.read_headers(&mf2);
+                            cs2.restrict_input_resolution((ui32)level,
+                                                          (ui32)level);
+                            param_siz siz = cs2.access_siz();
+                            h = siz.get_recon_height(0);
+                            w = siz.get_recon_width(0);
+                            if ((size_t)h != out_rows || (size_t)w != out_cols)
+                                err = "out shape does not match decoded level shape";
+                            else {
+                                cs2.create();
+                                pull_single_component_into(
+                                    cs2, out_ptr, out_rows, out_cols,
+                                    row_stride, element_size, is_unsigned,
+                                    do_clip, min_val, max_val);
                             }
+                            cs2.close();
                         }
                     }
                 }

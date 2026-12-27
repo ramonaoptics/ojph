@@ -236,14 +236,21 @@ def _tlm_with_part_of_an_entry(bodies):
     return bytes(segment), bodies
 
 
+def _not_divided_at_resolutions(bodies):
+    bodies = [b'', *bodies[:-2], bodies[-2] + bodies[-1]]
+    return _tlm([14 + len(body) for body in bodies]), bodies
+
+
 @pytest.mark.parametrize('layout', [
+    _not_divided_at_resolutions,
     _comment_like_a_tlm,
     _comment_like_a_tlm_before_the_tlm,
     _two_tlm,
     _tlm_with_part_of_an_entry,
 ])
-def test_tile_part_lengths_that_do_not_give_the_level(open_codestream, layout):
-    data = _encode(100, tlm_marker=False).tobytes()
+@pytest.mark.parametrize('size', [100, 600])
+def test_tile_part_lengths_that_do_not_give_the_level(open_codestream, layout, size):
+    data = _encode(size, tlm_marker=False).tobytes()
     start = data.index(b'\xff\x90')
     bodies = []
     position = start
@@ -259,7 +266,23 @@ def test_tile_part_lengths_that_do_not_give_the_level(open_codestream, layout):
     for level in LEVELS:
         expected = imread_from_memory(changed, level=level)
         assert np.array_equal(_read(fd, 0, changed, level), expected)
-        assert np.array_equal(_read(fd, 0, changed, level, header=changed), expected)
+        for header in (changed, changed[:PEEK_BYTES]):
+            assert np.array_equal(
+                _read(fd, 0, changed, level, header=header), expected)
+
+
+@pytest.mark.parametrize('level', LEVELS[1:])
+def test_reads_no_more_than_the_level_needs(tmp_path, level):
+    # The file ends with the level, so a longer read would come up short.
+    data = _encode(600)
+    path = tmp_path / 'cut.j2c'
+    path.write_bytes(data[:_bytes_needed(data, level)].tobytes())
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    try:
+        assert np.array_equal(
+            _read(fd, 0, data, level), imread_from_memory(data, level=level))
+    finally:
+        os.close(fd)
 
 
 def test_tlm_after_a_long_comment(open_codestream, empty_fd):

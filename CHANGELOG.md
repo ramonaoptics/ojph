@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `read_j2c_fd_into` returned wrong pixels when the tile-part lengths were
   spread over several TLM marker segments. It now reads such a codestream
   whole.
+- `read_j2c_fd_into` returned wrong pixels at reduced levels for a codestream
+  with one tile and `num_decompositions + 1` tile-parts that are not divided at
+  resolutions. It now finds this out and reads the codestream whole, except
+  when a resolution has several precincts: then the division at resolutions is
+  still assumed.
 - `peek_j2c_fd` returned a wrong size or image offset for a subsampled
   component when the image reaches close to 2^32 on the reference grid.
 - `read_j2c_fd_into` leaked its buffer when decoding failed on a read of more
