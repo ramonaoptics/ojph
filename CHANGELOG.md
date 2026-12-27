@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `read_j2c_fd_into` takes them as `header` in place of its first read.
   When they hold all that the level needs, the file is not read again. The
   array is not modified, so it can serve several levels and threads.
+  `header` must come from the same codestream. This is not checked: the header
+  of another file can give that file's pixels without an error.
 - `read_j2c_fd_into` returned wrong pixels at reduced levels for a tiled
   codestream with a TLM marker segment, one tile-part for each tile and one
   tile more than it has decompositions. It now reads all tiled codestreams

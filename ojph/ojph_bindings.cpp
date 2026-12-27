@@ -942,6 +942,8 @@ NB_MODULE(ojph_bindings, m) {
     //
     // ``header`` holds the first bytes of this same codestream, as returned by
     // peek_j2c_fd with return_header, and takes the place of the first read.
+    // The two are not compared: the header of another codestream gives that
+    // one's pixels, or an error.
     // When it holds all that ``level`` needs, the file is not read. It is never
     // written to, so threads can share it. When it does not hold the whole main
     // header it is ignored.

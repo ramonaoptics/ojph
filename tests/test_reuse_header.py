@@ -1,4 +1,5 @@
 """peek_j2c_fd(return_header=True) and read_j2c_fd_into(header=...)."""
+import errno
 import os
 from concurrent.futures import ThreadPoolExecutor
 
@@ -220,6 +221,34 @@ def test_reduced_levels_of_a_tiled_image(
         expected = imread_from_memory(data, level=level)
         assert np.array_equal(_read(fd, 0, data, level), expected)
         assert np.array_equal(_read(fd, 0, data, level, header=header), expected)
+
+
+@pytest.mark.skipif(not hasattr(os, 'O_DIRECT'), reason='needs os.O_DIRECT')
+@pytest.mark.parametrize('offset', [0, 4096])
+@pytest.mark.parametrize('tlm_marker', [True, False])
+@pytest.mark.parametrize('size', [100, 600])
+def test_file_opened_with_o_direct(tmp_path, size, tlm_marker, offset):
+    data = _encode(size, tlm_marker=tlm_marker)
+    path = tmp_path / 'direct.j2c'
+    # The codestream ends the file, at a length that is not aligned.
+    path.write_bytes(b'\x00' * offset + data.tobytes())
+    assert path.stat().st_size % 512
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    except OSError as error:
+        if error.errno != errno.EINVAL:
+            raise
+        pytest.skip('the file system of tmp_path does not support O_DIRECT')
+    try:
+        header = peek_j2c_fd(fd, offset, data.size, True, return_header=True)[-1]
+        assert np.array_equal(header, data[:PEEK_BYTES])
+        for level in LEVELS:
+            expected = imread_from_memory(data, level=level)
+            for kwargs in ({}, {'header': header}):
+                out = _read(fd, offset, data, level, o_direct=True, **kwargs)
+                assert np.array_equal(out, expected)
+    finally:
+        os.close(fd)
 
 
 def test_header_must_be_contiguous_bytes(open_codestream):
