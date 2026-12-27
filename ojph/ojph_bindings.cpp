@@ -214,18 +214,29 @@ inline bool holds_main_header(const ui8* data, size_t size) {
   return false;
 }
 
+// True when the image has more than one tile. The first tile holds the image's
+// first sample, so it is the only tile when it reaches (Xsiz, Ysiz).
+inline bool has_several_tiles(const param_siz& siz) {
+  ojph::size tile = siz.get_tile_size();
+  point origin = siz.get_tile_offset();
+  point extent = siz.get_image_extent();
+  return (ui64)origin.x + tile.w < extent.x ||
+         (ui64)origin.y + tile.h < extent.y;
+}
+
 // Parse the TLM marker segment out of an already-read main header to find how
 // many bytes of the codestream are needed to reconstruct ``level`` (number of
 // finest resolutions skipped). Returns 0 if the TLM is absent or inconsistent,
-// in which case the caller reads the whole tile. Assumes RLCP with one tile-part
-// per resolution.
+// in which case the caller reads the whole codestream. Assumes one tile, RLCP
+// and one tile-part per resolution.
 inline size_t tlm_bytes_to_read(const ui8* buf, size_t header_size,
                                 ui32 num_decompositions, int level) {
   size_t search = header_size < 200 ? header_size : 200;
   size_t idx = SIZE_MAX;
   for (size_t i = 0; i + 1 < search; ++i)
     if (buf[i] == 0xFF && buf[i + 1] == 0x55) { idx = i; break; }
-  if (idx == SIZE_MAX) return 0;
+  // The marker, Ltlm, Ztlm and Stlm take 6 bytes.
+  if (idx == SIZE_MAX || header_size - idx < 6) return 0;
 
   const ui8* p = buf + idx + 2;                 // past the 0xFF55 marker
   ui32 Ltlm = ((ui32)p[0] << 8) | p[1]; p += 2; // segment length
@@ -825,8 +836,7 @@ NB_MODULE(ojph_bindings, m) {
     // With ``tile_layout`` the tuple also ends with (tile_height, tile_width,
     // tile_y0, tile_x0, is_tiled): YTsiz, XTsiz, YTOsiz and XTOsiz on the
     // reference grid (ISO/IEC 15444-1 A.5.1), and whether the image has more
-    // than one tile. The first tile holds the image's first sample, so it is
-    // the only tile when it reaches (Xsiz, Ysiz).
+    // than one tile.
     // With ``return_header`` the last item is a uint8 array of the bytes that
     // were read, at most the first 64 KiB of the codestream, to pass to
     // read_j2c_fd_into as ``header``.
@@ -871,10 +881,7 @@ NB_MODULE(ojph_bindings, m) {
                         x0 = ojph_div_ceil(origin.x, step.x);
                         tile = siz.get_tile_size();
                         tile_origin = siz.get_tile_offset();
-                        point extent = siz.get_image_extent();
-                        is_tiled =
-                            (ui64)tile_origin.x + tile.w < extent.x ||
-                            (ui64)tile_origin.y + tile.h < extent.y;
+                        is_tiled = has_several_tiles(siz);
                         cs.close();
                         ok = true;
                     }
@@ -919,8 +926,8 @@ NB_MODULE(ojph_bindings, m) {
     //
     // Under a single nb::gil_scoped_release it: aligned-reads the header, parses
     // the TLM to learn how many bytes ``level`` needs, aligned-reads exactly
-    // those bytes into an aligned buffer (falling back to the whole tile if the
-    // TLM is absent), writes the EOC marker, then decodes into ``out``. All I/O
+    // those bytes into an aligned buffer (falling back to the whole codestream
+    // if the TLM is absent or the image has several tiles), writes the EOC marker, then decodes into ``out``. All I/O
     // uses O_DIRECT-compatible aligned buffers/lengths when ``o_direct`` is set,
     // so the caller's O_DIRECT fast path is preserved.
     //
@@ -999,10 +1006,12 @@ NB_MODULE(ojph_bindings, m) {
                     cs.read_headers(&mf);
                     ui32 nd = cs.access_cod().get_num_decompositions();
                     size_t header_size = (size_t)mf.tell();
-                    size_t bytes_to_read =
-                        tlm_bytes_to_read(first, header_size, nd, level);
+                    // The bytes of a level come first in each tile, not in
+                    // the codestream, so several tiles are read whole.
+                    size_t bytes_to_read = has_several_tiles(cs.access_siz())
+                        ? 0 : tlm_bytes_to_read(first, header_size, nd, level);
                     if (bytes_to_read == 0 || bytes_to_read > cap)
-                        bytes_to_read = cap;  // no/!TLM -> whole tile
+                        bytes_to_read = cap;  // read it whole
 
                     if (bytes_to_read <= have) {
                         // Fast path: the needed bytes are already in memory.

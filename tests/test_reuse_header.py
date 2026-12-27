@@ -176,6 +176,52 @@ def test_header_of_a_tiled_image(open_codestream):
         )
 
 
+def test_main_header_without_tile_part_lengths(open_codestream):
+    # The main header ends with a comment, at each of these lengths. Its text
+    # is arbitrary bytes, which must not be taken for a TLM marker segment.
+    data = _encode(100, tlm_marker=False).tobytes()
+    end = data.index(b'\xff\x90')
+    for size in range(1, 12):
+        text = (b'\xff\x55' * size)[-size:]
+        comment = b'\xff\x64' + (4 + size).to_bytes(2, 'big') + b'\x00\x00' + text
+        changed = np.frombuffer(data[:end] + comment + data[end:], np.uint8)
+        fd = open_codestream(changed)
+        header = changed[:end + len(comment) + 2].copy()
+        for level in LEVELS:
+            assert np.array_equal(
+                _read(fd, 0, changed, level, header=header),
+                imread_from_memory(changed, level=level),
+            )
+
+
+@pytest.mark.parametrize('tileparts_at_resolutions', [False, True])
+@pytest.mark.parametrize(('num_decompositions', 'tile_size'), [
+    # num_decompositions + 1 tiles, which is also the number of tile-parts of
+    # one tile divided at resolutions.
+    (1, (128, 64)), (3, (64, 64)),
+    (2, (64, 64)),
+])
+def test_reduced_levels_of_a_tiled_image(
+    open_codestream, num_decompositions, tile_size, tileparts_at_resolutions,
+):
+    image = np.random.default_rng(0).integers(0, 256, (128, 128), np.uint8)
+    codestream = Codestream()
+    codestream.access_siz().set_tile_size(Size(tile_size[1], tile_size[0]))
+    outfile = MemOutfile()
+    outfile.open()
+    imwrite(outfile, image, channel_order='HW', codestream=codestream,
+            num_decompositions=num_decompositions, tlm_marker=True,
+            tileparts_at_resolutions=tileparts_at_resolutions)
+    data = np.frombuffer(bytes(outfile.get_data()), np.uint8)
+    codestream.close()
+    fd = open_codestream(data)
+    header = peek_j2c_fd(fd, 0, data.size, return_header=True)[-1]
+    for level in range(num_decompositions + 1):
+        expected = imread_from_memory(data, level=level)
+        assert np.array_equal(_read(fd, 0, data, level), expected)
+        assert np.array_equal(_read(fd, 0, data, level, header=header), expected)
+
+
 def test_header_must_be_contiguous_bytes(open_codestream):
     data = _encode(100)
     fd = open_codestream(data)
