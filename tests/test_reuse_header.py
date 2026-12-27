@@ -1,0 +1,184 @@
+"""peek_j2c_fd(return_header=True) and read_j2c_fd_into(header=...)."""
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+from ojph._imread import imread_from_memory
+from ojph._imwrite import imwrite, imwrite_to_memory
+from ojph.ojph_bindings import (
+    Codestream, MemOutfile, Size, peek_j2c_fd, read_j2c_fd_into,
+)
+
+PEEK_BYTES = 65536
+NUM_DECOMPOSITIONS = 4
+LEVELS = range(NUM_DECOMPOSITIONS + 1)
+
+
+def _encode(size, *, tlm_marker=True):
+    # Noise does not compress: about 1.1 bytes for each pixel.
+    image = np.random.default_rng(size).integers(0, 256, (size, size), np.uint8)
+    return np.frombuffer(bytes(imwrite_to_memory(
+        image, channel_order='HW', num_decompositions=NUM_DECOMPOSITIONS,
+        progression_order='RLCP', tlm_marker=tlm_marker,
+    )), np.uint8)
+
+
+def _bytes_needed(data, level):
+    """The end of the last tile-part of ``level``, and the two bytes after it
+    that the EOC marker replaces."""
+    data = data.tobytes()
+    position = data.index(b'\xff\x90')
+    for _ in range(NUM_DECOMPOSITIONS + 1 - level):
+        assert data[position:position + 2] == b'\xff\x90'
+        position += int.from_bytes(data[position + 6:position + 10], 'big')
+    return position + 2
+
+
+def _read(fd, offset, data, level, **kwargs):
+    out = np.empty(imread_from_memory(data, level=level).shape, np.uint8)
+    read_j2c_fd_into(fd, offset, data.size, out, level, 0, 255, **kwargs)
+    return out
+
+
+@pytest.fixture
+def open_codestream(tmp_path):
+    fds = []
+
+    def open_codestream(data, offset=0):
+        path = tmp_path / f'{len(fds)}.j2c'
+        # Bytes after the codestream, as in a container file.
+        path.write_bytes(b'\x00' * offset + data.tobytes() + b'\xa5' * 9000)
+        fds.append(os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0)))
+        return fds[-1]
+
+    yield open_codestream
+    for fd in fds:
+        os.close(fd)
+
+
+@pytest.fixture
+def empty_fd(tmp_path):
+    """A read from this file fails, so one that succeeds did not use it."""
+    path = tmp_path / 'empty'
+    path.write_bytes(b'')
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    yield fd
+    os.close(fd)
+
+
+@pytest.mark.parametrize('o_direct', [False, True])
+@pytest.mark.parametrize('offset', [0, 4096])
+@pytest.mark.parametrize('tlm_marker', [True, False])
+@pytest.mark.parametrize('size', [100, 600])
+def test_same_pixels_as_without_header(
+    open_codestream, empty_fd, size, tlm_marker, offset, o_direct,
+):
+    data = _encode(size, tlm_marker=tlm_marker)
+    assert (data.size > PEEK_BYTES) == (size == 600)
+    fd = open_codestream(data, offset)
+
+    *info, header = peek_j2c_fd(fd, offset, data.size, o_direct, return_header=True)
+    assert tuple(info) == (NUM_DECOMPOSITIONS, size, size)
+    assert header.dtype == np.uint8
+    assert np.array_equal(header, data[:PEEK_BYTES])
+
+    header.flags.writeable = False
+    before = header.copy()
+    # Each level twice in a row, and from the deepest to full resolution.
+    for level in [*LEVELS, *reversed(LEVELS)]:
+        expected = imread_from_memory(data, level=level)
+        without = _read(fd, offset, data, level, o_direct=o_direct)
+        with_header = _read(fd, offset, data, level, o_direct=o_direct, header=header)
+        assert np.array_equal(without, expected)
+        assert np.array_equal(with_header, expected)
+        assert np.array_equal(header, before)
+
+        needed = _bytes_needed(data, level) if tlm_marker else data.size
+        if needed <= header.size:
+            from_memory = _read(empty_fd, offset, data, level, header=header)
+            assert np.array_equal(from_memory, expected)
+
+
+@pytest.mark.parametrize('level', LEVELS)
+def test_level_ends_at_the_end_of_the_header(open_codestream, empty_fd, level):
+    data = _encode(600)
+    fd = open_codestream(data)
+    expected = imread_from_memory(data, level=level)
+    needed = _bytes_needed(data, level)
+
+    exact = data[:needed].copy()
+    assert np.array_equal(_read(empty_fd, 0, data, level, header=exact), expected)
+
+    one_short = data[:needed - 1].copy()
+    assert np.array_equal(_read(fd, 0, data, level, header=one_short), expected)
+    with pytest.raises(ValueError, match='short read'):
+        _read(empty_fd, 0, data, level, header=one_short)
+
+
+def test_header_shorter_than_the_main_header(open_codestream):
+    data = _encode(100)
+    fd = open_codestream(data)
+    main_header = data.tobytes().index(b'\xff\x90') + 2
+    expected = imread_from_memory(data, level=2)
+    for size in range(main_header + 2):
+        # A separate allocation, so that a memory checker sees a read past it.
+        header = data[:size].copy()
+        assert np.array_equal(_read(fd, 0, data, 2, header=header), expected)
+
+
+def test_header_longer_than_the_codestream(open_codestream, empty_fd):
+    data = _encode(100, tlm_marker=False)
+    header = np.concatenate([data, np.full(5000, 0xA5, np.uint8)])
+    for level in LEVELS:
+        assert np.array_equal(
+            _read(empty_fd, 0, data, level, header=header),
+            imread_from_memory(data, level=level),
+        )
+
+
+def test_threads_share_a_header(open_codestream, empty_fd):
+    data = _encode(600)
+    fd = open_codestream(data)
+    header = peek_j2c_fd(fd, 0, data.size, return_header=True)[-1]
+    levels = [level for level in LEVELS if _bytes_needed(data, level) <= header.size]
+    assert len(levels) > 1
+    expected = {level: imread_from_memory(data, level=level) for level in levels}
+
+    def check(level):
+        out = _read(empty_fd, 0, data, level, header=header)
+        return np.array_equal(out, expected[level])
+
+    with ThreadPoolExecutor(8) as pool:
+        assert all(pool.map(check, levels * 50))
+
+
+def test_header_of_a_tiled_image(open_codestream):
+    image = np.random.default_rng(0).integers(0, 256, (128, 128), np.uint8)
+    codestream = Codestream()
+    codestream.access_siz().set_tile_size(Size(64, 128))
+    outfile = MemOutfile()
+    outfile.open()
+    imwrite(outfile, image, channel_order='HW', codestream=codestream,
+            num_decompositions=NUM_DECOMPOSITIONS)
+    data = np.frombuffer(bytes(outfile.get_data()), np.uint8)
+    codestream.close()
+    fd = open_codestream(data)
+
+    result = peek_j2c_fd(
+        fd, 0, data.size, image_offset=True, tile_layout=True, return_header=True)
+    assert result[:-1] == (NUM_DECOMPOSITIONS, 128, 128, 0, 0, 128, 64, 0, 0, True)
+    for level in LEVELS:
+        assert np.array_equal(
+            _read(fd, 0, data, level, header=result[-1]),
+            imread_from_memory(data, level=level),
+        )
+
+
+def test_header_must_be_contiguous_bytes(open_codestream):
+    data = _encode(100)
+    fd = open_codestream(data)
+    for header in [data[::2], data.astype(np.uint16), data.reshape(1, -1)]:
+        with pytest.raises(TypeError):
+            _read(fd, 0, data, 0, header=header)

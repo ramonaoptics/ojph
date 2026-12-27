@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the SIZ marker segment (ISO/IEC 15444-1, A.5.1), on the reference grid, and
   whether the image has more than one tile. The default return value is
   unchanged.
+- `peek_j2c_fd` takes `return_header=True` to also return the bytes it read,
+  and `read_j2c_fd_into` takes them as `header` in place of its first read.
+  When they hold all that the level needs, the file is not read again. The
+  array is not modified, so it can serve several levels and threads.
 
 ## [0.12.0] - 2026-12-24
 

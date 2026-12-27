@@ -1,8 +1,11 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <cstdlib>
@@ -121,6 +124,11 @@ inline void aligned_free(void* p) {
 #endif
 }
 
+struct aligned_deleter {
+  void operator()(ui8* p) const { aligned_free(p); }
+};
+using aligned_buffer = std::unique_ptr<ui8[], aligned_deleter>;
+
 // The buffer read_j2c_fd_into reads a codestream into, kept for the thread's
 // next read: a fresh allocation of a few megabytes comes from the kernel as
 // new pages, a page fault for every 4 KB, which costs more than the read.
@@ -182,6 +190,28 @@ inline int64_t pread_region(int fd, void* buf, size_t count, int64_t offset,
   }
   return (int64_t)done;
 #endif
+}
+
+// True when data starts with a whole main header, from the SOC marker to the
+// first SOT marker, so that parsing it does not run out of bytes.
+inline bool holds_main_header(const ui8* data, size_t size) {
+  if (size < 2 || data[0] != 0xFF || data[1] != 0x4F)
+    return false;
+  size_t pos = 2;
+  while (size - pos >= 2) {
+    if (data[pos] != 0xFF)
+      return false;
+    if (data[pos + 1] == 0x90)
+      return true;
+    if (size - pos < 4)
+      return false;
+    // The length counts its own two bytes, but not the marker.
+    size_t length = ((size_t)data[pos + 2] << 8) | data[pos + 3];
+    if (length < 2 || size - pos - 2 < length)
+      return false;
+    pos += 2 + length;
+  }
+  return false;
 }
 
 // Parse the TLM marker segment out of an already-read main header to find how
@@ -797,17 +827,23 @@ NB_MODULE(ojph_bindings, m) {
     // reference grid (ISO/IEC 15444-1 A.5.1), and whether the image has more
     // than one tile. The first tile holds the image's first sample, so it is
     // the only tile when it reaches (Xsiz, Ysiz).
+    // With ``return_header`` the last item is a uint8 array of the bytes that
+    // were read, at most the first 64 KiB of the codestream, to pass to
+    // read_j2c_fd_into as ``header``.
     // GIL-free apart from argument marshalling. Callers should cache the result
     // per (device, inode, offset); the codestream header never changes.
     // -----------------------------------------------------------------------
     m.def("peek_j2c_fd",
         [](int fd, int64_t offset, int64_t nbytes, bool o_direct,
-           bool image_offset, bool tile_layout) -> nb::tuple {
+           bool image_offset, bool tile_layout,
+           bool return_header) -> nb::tuple {
             constexpr size_t PEEK = 65536;
             ui32 nd = 0, h = 0, w = 0, y0 = 0, x0 = 0;
             ojph::size tile;
             point tile_origin;
             bool is_tiled = false;
+            aligned_buffer buf;
+            size_t have = 0;
             bool ok = false;
             {
                 nb::gil_scoped_release release;
@@ -815,12 +851,14 @@ NB_MODULE(ojph_bindings, m) {
                 if ((size_t)nbytes < want)
                     want = o_direct ? round_up((size_t)nbytes, OJPH_READ_ALIGN)
                                     : (size_t)nbytes;
-                ui8* buf = (ui8*)aligned_read_alloc(want);
+                buf.reset((ui8*)aligned_read_alloc(want));
                 if (buf) {
-                    int64_t got = pread_region(fd, buf, want, offset, o_direct);
+                    int64_t got =
+                        pread_region(fd, buf.get(), want, offset, o_direct);
                     if (got > 0) {
+                        have = (size_t)got;
                         mem_infile mf;
-                        mf.open(buf, (size_t)got);
+                        mf.open(buf.get(), have);
                         codestream cs;
                         cs.read_headers(&mf);
                         nd = cs.access_cod().get_num_decompositions();
@@ -840,7 +878,6 @@ NB_MODULE(ojph_bindings, m) {
                         cs.close();
                         ok = true;
                     }
-                    aligned_free(buf);
                 }
             }
             if (!ok)
@@ -860,11 +897,21 @@ NB_MODULE(ojph_bindings, m) {
                 result.append(tile_origin.x);
                 result.append(is_tiled);
             }
+            if (return_header) {
+                // An aligned read can go past the end of the codestream.
+                if (have > (size_t)nbytes)
+                    have = (size_t)nbytes;
+                ui8* data = buf.get();
+                nb::capsule owner(data, [](void* p) noexcept { aligned_free(p); });
+                buf.release();
+                result.append(nb::cast(
+                    nb::ndarray<nb::numpy, ui8, nb::ndim<1>>(data, {have}, owner)));
+            }
             return nb::tuple(result);
         },
         nb::arg("fd"), nb::arg("offset"), nb::arg("nbytes"),
         nb::arg("o_direct") = false, nb::arg("image_offset") = false,
-        nb::arg("tile_layout") = false);
+        nb::arg("tile_layout") = false, nb::arg("return_header") = false);
 
     // -----------------------------------------------------------------------
     // read_j2c_fd_into: the whole reduced-resolution read for one codestream,
@@ -877,13 +924,21 @@ NB_MODULE(ojph_bindings, m) {
     // uses O_DIRECT-compatible aligned buffers/lengths when ``o_direct`` is set,
     // so the caller's O_DIRECT fast path is preserved.
     //
+    // ``header`` holds the first bytes of this same codestream, as returned by
+    // peek_j2c_fd with return_header, and takes the place of the first read.
+    // When it holds all that ``level`` needs, the file is not read. It is never
+    // written to, so threads can share it. When it does not hold the whole main
+    // header it is ignored.
+    //
     // ``out`` must be a pre-allocated C-contiguous 2D array at the level shape
     // (use peek_j2c_fd with image_offset, cached per file). Returns the
     // decoded (height, width). Single-component uint8/uint16/int8/int16.
     // -----------------------------------------------------------------------
     m.def("read_j2c_fd_into",
         [](int fd, int64_t offset, int64_t nbytes, any_array out, int level,
-           nb::object min_val_obj, nb::object max_val_obj, bool o_direct)
+           nb::object min_val_obj, nb::object max_val_obj, bool o_direct,
+           std::optional<nb::ndarray<const ui8, nb::ndim<1>, nb::c_contig,
+                                     nb::device::cpu>> header)
             -> std::pair<ui32, ui32> {
             if (out.ndim() != 2)
                 throw nb::value_error("out must be 2-dimensional (single component)");
@@ -899,6 +954,8 @@ NB_MODULE(ojph_bindings, m) {
             bool do_clip = !min_val_obj.is_none() && !max_val_obj.is_none();
             si32 min_val = do_clip ? nb::cast<si32>(min_val_obj) : 0;
             si32 max_val = do_clip ? nb::cast<si32>(max_val_obj) : 0;
+            const ui8* header_ptr = header ? header->data() : nullptr;
+            size_t header_len = header ? header->size() : 0;
 
             ui32 h = 0, w = 0;
             const char* err = nullptr;
@@ -911,92 +968,114 @@ NB_MODULE(ojph_bindings, m) {
                 // codestream parsed here is reused to decode when the data fits.
                 constexpr size_t INITIAL = 65536;
                 size_t cap = (size_t)nbytes;
-                size_t first_len = INITIAL < cap ? INITIAL : cap;
-                if (o_direct) first_len = round_up(first_len, OJPH_READ_ALIGN);
-                ui8* buf = (ui8*)aligned_read_alloc(first_len + OJPH_READ_ALIGN);
-                if (!buf) {
-                    err = "read_j2c_fd_into: allocation failed";
+                if (header_len > cap) header_len = cap;
+                aligned_buffer buf;
+                const ui8* first = nullptr;  // the caller's header, or buf
+                size_t have = 0;
+                if (holds_main_header(header_ptr, header_len)) {
+                    first = header_ptr;
+                    have = header_len;
                 } else {
-                    int64_t got = pread_region(fd, buf, first_len, offset, o_direct);
-                    if (got <= 0) {
-                        err = "read_j2c_fd_into: short read";
-                        aligned_free(buf);
+                    size_t first_len = INITIAL < cap ? INITIAL : cap;
+                    if (o_direct) first_len = round_up(first_len, OJPH_READ_ALIGN);
+                    buf.reset((ui8*)aligned_read_alloc(first_len + OJPH_READ_ALIGN));
+                    if (!buf) {
+                        err = "read_j2c_fd_into: allocation failed";
                     } else {
-                        size_t have = (size_t)got;
-                        mem_infile mf;
-                        mf.open(buf, have);
-                        codestream cs;
-                        cs.read_headers(&mf);
-                        ui32 nd = cs.access_cod().get_num_decompositions();
-                        size_t header_size = (size_t)mf.tell();
-                        size_t bytes_to_read =
-                            tlm_bytes_to_read(buf, header_size, nd, level);
-                        if (bytes_to_read == 0 || bytes_to_read > cap)
-                            bytes_to_read = cap;  // no/!TLM -> whole tile
-
-                        if (bytes_to_read <= have) {
-                            // Fast path: needed bytes are already in buf. Reuse
-                            // the codestream we just parsed -- no second read,
-                            // no second read_headers.
-                            buf[bytes_to_read - 2] = 0xFF;
-                            buf[bytes_to_read - 1] = 0xD9;
-                            cs.restrict_input_resolution((ui32)level, (ui32)level);
-                            param_siz siz = cs.access_siz();
-                            h = siz.get_recon_height(0);
-                            w = siz.get_recon_width(0);
-                            if ((size_t)h != out_rows || (size_t)w != out_cols)
-                                err = "out shape does not match decoded level shape";
-                            else {
-                                cs.create();
-                                pull_single_component_into(
-                                    cs, out_ptr, out_rows, out_cols, row_stride,
-                                    element_size, is_unsigned, do_clip,
-                                    min_val, max_val);
-                            }
-                            cs.close();
-                            aligned_free(buf);
+                        int64_t got = pread_region(fd, buf.get(), first_len,
+                                                   offset, o_direct);
+                        if (got <= 0) {
+                            err = "read_j2c_fd_into: short read";
                         } else {
-                            // Shallow level: read the full extent this level
-                            // needs into a fresh buffer, then decode.
-                            cs.close();
-                            aligned_free(buf);
-                            size_t read_len = o_direct
-                                ? round_up(bytes_to_read, OJPH_READ_ALIGN)
-                                : bytes_to_read;
-                            ui8* dbuf =
-                                acquire_read_buffer(read_len + OJPH_READ_ALIGN);
-                            if (!dbuf) {
-                                err = "read_j2c_fd_into: allocation failed";
+                            first = buf.get();
+                            have = (size_t)got;
+                        }
+                    }
+                }
+                if (first) {
+                    mem_infile mf;
+                    mf.open(first, have);
+                    codestream cs;
+                    cs.read_headers(&mf);
+                    ui32 nd = cs.access_cod().get_num_decompositions();
+                    size_t header_size = (size_t)mf.tell();
+                    size_t bytes_to_read =
+                        tlm_bytes_to_read(first, header_size, nd, level);
+                    if (bytes_to_read == 0 || bytes_to_read > cap)
+                        bytes_to_read = cap;  // no/!TLM -> whole tile
+
+                    if (bytes_to_read <= have) {
+                        // Fast path: the needed bytes are already in memory.
+                        // Reuse the codestream we just parsed -- no second
+                        // read, no second read_headers.
+                        if (!buf) {
+                            // They are the caller's, and the EOC marker
+                            // goes into them: continue in a copy.
+                            buf.reset((ui8*)aligned_read_alloc(bytes_to_read));
+                            if (!buf) throw std::bad_alloc();
+                            memcpy(buf.get(), first, bytes_to_read);
+                            mf.close();
+                            mf.open(buf.get(), bytes_to_read);
+                            mf.seek((si64)header_size,
+                                    infile_base::OJPH_SEEK_SET);
+                        }
+                        buf[bytes_to_read - 2] = 0xFF;
+                        buf[bytes_to_read - 1] = 0xD9;
+                        cs.restrict_input_resolution((ui32)level, (ui32)level);
+                        param_siz siz = cs.access_siz();
+                        h = siz.get_recon_height(0);
+                        w = siz.get_recon_width(0);
+                        if ((size_t)h != out_rows || (size_t)w != out_cols)
+                            err = "out shape does not match decoded level shape";
+                        else {
+                            cs.create();
+                            pull_single_component_into(
+                                cs, out_ptr, out_rows, out_cols, row_stride,
+                                element_size, is_unsigned, do_clip,
+                                min_val, max_val);
+                        }
+                        cs.close();
+                    } else {
+                        // Shallow level: read the full extent this level
+                        // needs into a fresh buffer, then decode.
+                        cs.close();
+                        buf.reset();
+                        size_t read_len = o_direct
+                            ? round_up(bytes_to_read, OJPH_READ_ALIGN)
+                            : bytes_to_read;
+                        ui8* dbuf =
+                            acquire_read_buffer(read_len + OJPH_READ_ALIGN);
+                        if (!dbuf) {
+                            err = "read_j2c_fd_into: allocation failed";
+                        } else {
+                            int64_t g2 = pread_region(fd, dbuf, read_len,
+                                                      offset, o_direct);
+                            if (g2 < (int64_t)bytes_to_read) {
+                                err = "read_j2c_fd_into: short read";
                             } else {
-                                int64_t g2 = pread_region(fd, dbuf, read_len,
-                                                          offset, o_direct);
-                                if (g2 < (int64_t)bytes_to_read) {
-                                    err = "read_j2c_fd_into: short read";
-                                } else {
-                                    dbuf[bytes_to_read - 2] = 0xFF;
-                                    dbuf[bytes_to_read - 1] = 0xD9;
-                                    mem_infile mf2;
-                                    mf2.open(dbuf, bytes_to_read);
-                                    codestream cs2;
-                                    cs2.read_headers(&mf2);
-                                    cs2.restrict_input_resolution((ui32)level,
-                                                                  (ui32)level);
-                                    param_siz siz = cs2.access_siz();
-                                    h = siz.get_recon_height(0);
-                                    w = siz.get_recon_width(0);
-                                    if ((size_t)h != out_rows || (size_t)w != out_cols)
-                                        err = "out shape does not match decoded level shape";
-                                    else {
-                                        cs2.create();
-                                        pull_single_component_into(
-                                            cs2, out_ptr, out_rows, out_cols,
-                                            row_stride, element_size, is_unsigned,
-                                            do_clip, min_val, max_val);
-                                    }
-                                    cs2.close();
+                                dbuf[bytes_to_read - 2] = 0xFF;
+                                dbuf[bytes_to_read - 1] = 0xD9;
+                                mem_infile mf2;
+                                mf2.open(dbuf, bytes_to_read);
+                                codestream cs2;
+                                cs2.read_headers(&mf2);
+                                cs2.restrict_input_resolution((ui32)level,
+                                                              (ui32)level);
+                                param_siz siz = cs2.access_siz();
+                                h = siz.get_recon_height(0);
+                                w = siz.get_recon_width(0);
+                                if ((size_t)h != out_rows || (size_t)w != out_cols)
+                                    err = "out shape does not match decoded level shape";
+                                else {
+                                    cs2.create();
+                                    pull_single_component_into(
+                                        cs2, out_ptr, out_rows, out_cols,
+                                        row_stride, element_size, is_unsigned,
+                                        do_clip, min_val, max_val);
                                 }
-                                release_read_buffer(dbuf);
+                                cs2.close();
                             }
+                            release_read_buffer(dbuf);
                         }
                     }
                 }
@@ -1007,7 +1086,8 @@ NB_MODULE(ojph_bindings, m) {
         },
         nb::arg("fd"), nb::arg("offset"), nb::arg("nbytes"), nb::arg("out"),
         nb::arg("level"), nb::arg("min_val") = nb::none(),
-        nb::arg("max_val") = nb::none(), nb::arg("o_direct") = false);
+        nb::arg("max_val") = nb::none(), nb::arg("o_direct") = false,
+        nb::arg("header").noconvert() = nb::none());
 
     nb::class_<point>(m, "Point")
         .def(nb::init<ui32, ui32>(), nb::arg("x") = 0, nb::arg("y") = 0)  // Constructor with default args
