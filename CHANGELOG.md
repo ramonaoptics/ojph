@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole.
 - `peek_j2c_fd` returned a wrong size or image offset for a subsampled
   component when the image reaches close to 2^32 on the reference grid.
+- `read_j2c_fd_into` leaked its buffer when decoding failed on a read of more
+  than 64 MiB.
 
 ## [0.12.0] - 2026-12-24
 

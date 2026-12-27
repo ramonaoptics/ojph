@@ -143,7 +143,7 @@ struct read_buffer {
 
 thread_local read_buffer kept_read_buffer;
 
-// A buffer of at least size bytes, given back with release_read_buffer.
+// A buffer of at least size bytes, to hold in an acquired_buffer.
 inline ui8* acquire_read_buffer(size_t size) {
   read_buffer& kept = kept_read_buffer;
   if (size <= kept.size)
@@ -157,10 +157,13 @@ inline ui8* acquire_read_buffer(size_t size) {
   return p;
 }
 
-inline void release_read_buffer(ui8* p) {
-  if (p != kept_read_buffer.data)
-    aligned_free(p);
-}
+struct read_buffer_releaser {
+  void operator()(ui8* p) const {
+    if (p != kept_read_buffer.data)
+      aligned_free(p);
+  }
+};
+using acquired_buffer = std::unique_ptr<ui8[], read_buffer_releaser>;
 
 // pread the full [offset, offset+count) region (looping over short reads for a
 // regular fd). For an O_DIRECT fd the caller passes an aligned buf/count/offset
@@ -1058,12 +1061,12 @@ NB_MODULE(ojph_bindings, m) {
                         size_t read_len = o_direct
                             ? round_up(bytes_to_read, OJPH_READ_ALIGN)
                             : bytes_to_read;
-                        ui8* dbuf =
-                            acquire_read_buffer(read_len + OJPH_READ_ALIGN);
+                        acquired_buffer dbuf(
+                            acquire_read_buffer(read_len + OJPH_READ_ALIGN));
                         if (!dbuf) {
                             err = "read_j2c_fd_into: allocation failed";
                         } else {
-                            int64_t g2 = pread_region(fd, dbuf, read_len,
+                            int64_t g2 = pread_region(fd, dbuf.get(), read_len,
                                                       offset, o_direct);
                             if (g2 < (int64_t)bytes_to_read) {
                                 err = "read_j2c_fd_into: short read";
@@ -1071,7 +1074,7 @@ NB_MODULE(ojph_bindings, m) {
                                 dbuf[bytes_to_read - 2] = 0xFF;
                                 dbuf[bytes_to_read - 1] = 0xD9;
                                 mem_infile mf2;
-                                mf2.open(dbuf, bytes_to_read);
+                                mf2.open(dbuf.get(), bytes_to_read);
                                 codestream cs2;
                                 cs2.read_headers(&mf2);
                                 cs2.restrict_input_resolution((ui32)level,
@@ -1090,7 +1093,6 @@ NB_MODULE(ojph_bindings, m) {
                                 }
                                 cs2.close();
                             }
-                            release_read_buffer(dbuf);
                         }
                     }
                 }
