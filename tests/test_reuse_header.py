@@ -1,6 +1,7 @@
 """peek_j2c_fd(return_header=True) and read_j2c_fd_into(header=...)."""
 import errno
 import os
+import struct
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -178,8 +179,9 @@ def test_header_of_a_tiled_image(open_codestream):
 
 
 def test_main_header_without_tile_part_lengths(open_codestream):
-    # The main header ends with a comment, at each of these lengths. Its text
-    # is arbitrary bytes, which must not be taken for a TLM marker segment.
+    # The main header ends with a comment, at each of these lengths. This test
+    # needs AddressSanitizer to fail: it looks for reads past the end of
+    # ``header``, which do not change the pixels.
     data = _encode(100, tlm_marker=False).tobytes()
     end = data.index(b'\xff\x90')
     for size in range(1, 12):
@@ -193,6 +195,84 @@ def test_main_header_without_tile_part_lengths(open_codestream):
                 _read(fd, 0, changed, level, header=header),
                 imread_from_memory(changed, level=level),
             )
+
+
+def _tlm(lengths, index=0):
+    """A TLM marker segment with 1-byte tile indices and 4-byte lengths."""
+    entries = b''.join(struct.pack('>BI', 0, length) for length in lengths)
+    return b'\xff\x55' + struct.pack('>HBB', 4 + len(entries), index, 0x50) + entries
+
+
+def _comment(text):
+    return b'\xff\x64' + struct.pack('>HH', 4 + len(text), 0) + text
+
+
+def _tile_parts(bodies):
+    return [
+        b'\xff\x90' + struct.pack('>HHIBB', 10, 0, 14 + len(body), i, len(bodies))
+        + b'\xff\x93' + body for i, body in enumerate(bodies)
+    ]
+
+
+def _comment_like_a_tlm(bodies):
+    return _comment(_tlm([30] * len(bodies))), bodies
+
+
+def _comment_like_a_tlm_before_the_tlm(bodies):
+    head, _ = _comment_like_a_tlm(bodies)
+    return head + _tlm([14 + len(body) for body in bodies]), bodies
+
+
+def _two_tlm(bodies):
+    bodies = [b''] * len(bodies) + bodies
+    lengths = [14 + len(body) for body in bodies]
+    half = len(lengths) // 2
+    return _tlm(lengths[:half]) + _tlm(lengths[half:], 1), bodies
+
+
+def _tlm_with_part_of_an_entry(bodies):
+    segment = bytearray(_tlm([30] * len(bodies)) + b'\0')
+    segment[2:4] = (len(segment) - 2).to_bytes(2, 'big')
+    return bytes(segment), bodies
+
+
+@pytest.mark.parametrize('layout', [
+    _comment_like_a_tlm,
+    _comment_like_a_tlm_before_the_tlm,
+    _two_tlm,
+    _tlm_with_part_of_an_entry,
+])
+def test_tile_part_lengths_that_do_not_give_the_level(open_codestream, layout):
+    data = _encode(100, tlm_marker=False).tobytes()
+    start = data.index(b'\xff\x90')
+    bodies = []
+    position = start
+    while data[position:position + 2] == b'\xff\x90':
+        end = position + int.from_bytes(data[position + 6:position + 10], 'big')
+        bodies.append(data[position + 14:end])
+        position = end
+    assert len(bodies) == NUM_DECOMPOSITIONS + 1
+    segments, bodies = layout(bodies)
+    changed = np.frombuffer(
+        data[:start] + segments + b''.join(_tile_parts(bodies)) + b'\xff\xd9', np.uint8)
+    fd = open_codestream(changed)
+    for level in LEVELS:
+        expected = imread_from_memory(changed, level=level)
+        assert np.array_equal(_read(fd, 0, changed, level), expected)
+        assert np.array_equal(_read(fd, 0, changed, level, header=changed), expected)
+
+
+def test_tlm_after_a_long_comment(open_codestream, empty_fd):
+    data = _encode(100).tobytes()
+    tlm = data.index(b'\xff\x55')
+    data = np.frombuffer(data[:tlm] + _comment(b'x' * 1000) + data[tlm:], np.uint8)
+    for level in LEVELS:
+        # Reading fewer bytes than the codestream shows that the TLM was used.
+        header = data[:_bytes_needed(data, level)].copy()
+        assert np.array_equal(
+            _read(empty_fd, 0, data, level, header=header),
+            imread_from_memory(data, level=level),
+        )
 
 
 @pytest.mark.parametrize('tileparts_at_resolutions', [False, True])

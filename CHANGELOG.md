@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   codestream with a TLM marker segment, one tile-part for each tile and one
   tile more than it has decompositions. It now reads all tiled codestreams
   whole.
+- `read_j2c_fd_into` could return wrong pixels, or raise an error, when a
+  comment in the main header held the bytes of a TLM marker. It now walks the
+  marker segments, and also finds a TLM marker segment behind a long comment.
+- `read_j2c_fd_into` returned wrong pixels when the tile-part lengths were
+  spread over several TLM marker segments. It now reads such a codestream
+  whole.
 - `peek_j2c_fd` returned a wrong size or image offset for a subsampled
   component when the image reaches close to 2^32 on the reference grid.
 - `read_j2c_fd_into` leaked its buffer when decoding failed on a read of more

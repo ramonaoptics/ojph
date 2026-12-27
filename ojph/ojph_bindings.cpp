@@ -195,26 +195,37 @@ inline int64_t pread_region(int fd, void* buf, size_t count, int64_t offset,
 #endif
 }
 
-// True when data starts with a whole main header, from the SOC marker to the
-// first SOT marker, so that parsing it does not run out of bytes.
-inline bool holds_main_header(const ui8* data, size_t size) {
+// What a walk over the marker segments of a main header finds. A search for
+// the marker of a segment is not enough: a COM segment can hold any bytes.
+struct main_header_info {
+  bool is_whole = false;     // from the SOC marker to the first SOT marker
+  size_t num_tlm = 0;        // number of TLM marker segments
+  const ui8* tlm = nullptr;  // the first one, after its marker
+};
+
+inline main_header_info walk_main_header(const ui8* data, size_t size) {
+  main_header_info info;
   if (size < 2 || data[0] != 0xFF || data[1] != 0x4F)
-    return false;
+    return info;
   size_t pos = 2;
   while (size - pos >= 2) {
     if (data[pos] != 0xFF)
-      return false;
-    if (data[pos + 1] == 0x90)
-      return true;
+      return info;
+    if (data[pos + 1] == 0x90) {
+      info.is_whole = true;
+      return info;
+    }
     if (size - pos < 4)
-      return false;
+      return info;
     // The length counts its own two bytes, but not the marker.
     size_t length = ((size_t)data[pos + 2] << 8) | data[pos + 3];
     if (length < 2 || size - pos - 2 < length)
-      return false;
+      return info;
+    if (data[pos + 1] == 0x55 && info.num_tlm++ == 0)
+      info.tlm = data + pos + 2;
     pos += 2 + length;
   }
-  return false;
+  return info;
 }
 
 // True when the image has more than one tile. The first tile holds the image's
@@ -232,46 +243,38 @@ inline ui32 div_ceil_u32(ui32 a, ui32 b) {
   return (ui32)(((ui64)a + b - 1) / b);
 }
 
-// Parse the TLM marker segment out of an already-read main header to find how
-// many bytes of the codestream are needed to reconstruct ``level`` (number of
-// finest resolutions skipped). Returns 0 if the TLM is absent or inconsistent,
-// in which case the caller reads the whole codestream. Assumes one tile, RLCP
-// and one tile-part per resolution.
+// Find in the TLM marker segment (ISO/IEC 15444-1, A.7.1) of an already-read
+// main header how many bytes of the codestream are needed to reconstruct
+// ``level`` (number of finest resolutions skipped). Returns 0 when that is all
+// of them or not known, in which case the caller reads the whole codestream.
+// Assumes one tile, with one tile-part for each resolution, lowest first.
+// ``header_size`` ends after the first SOT marker.
 inline size_t tlm_bytes_to_read(const ui8* buf, size_t header_size,
                                 ui32 num_decompositions, int level) {
-  size_t search = header_size < 200 ? header_size : 200;
-  size_t idx = SIZE_MAX;
-  for (size_t i = 0; i + 1 < search; ++i)
-    if (buf[i] == 0xFF && buf[i + 1] == 0x55) { idx = i; break; }
-  // The marker, Ltlm, Ztlm and Stlm take 6 bytes.
-  if (idx == SIZE_MAX || header_size - idx < 6) return 0;
-
-  const ui8* p = buf + idx + 2;                 // past the 0xFF55 marker
-  ui32 Ltlm = ((ui32)p[0] << 8) | p[1]; p += 2; // segment length
-  p += 1;                                       // Ztlm
-  ui8 Stlm = p[0]; p += 1;
-  int ST = (Stlm & 0x30) >> 4;
-  int Ttlm_bytes = (ST == 0) ? 0 : (ST == 1 ? 1 : 2);
-  int SP = (Stlm & 0x40) >> 6;
-  int Ptlm_bytes = (SP == 0) ? 2 : 4;
-  int per = Ttlm_bytes + Ptlm_bytes;
-  if (per == 0) return 0;
-  int num_tile_parts = (int)(Ltlm - 4) / per;
-  if (num_tile_parts != (int)num_decompositions + 1) return 0;
-
-  if (level < 0) level = 0;
+  if (level <= 0) return 0;
   if (level > (int)num_decompositions) level = (int)num_decompositions;
-  int target = num_tile_parts - 1 - level;      // cumulative index for this level
 
-  // Guard against reading past what we actually have in the header buffer.
-  const ui8* end = buf + header_size;
+  main_header_info info = walk_main_header(buf, header_size);
+  // Several segments share out the tile-parts between them.
+  if (!info.is_whole || info.num_tlm != 1) return 0;
+
+  const ui8* p = info.tlm;
+  size_t Ltlm = ((size_t)p[0] << 8) | p[1];     // Ltlm, Ztlm and Stlm: 4 bytes
+  if (Ltlm < 4) return 0;
+  int ST = (p[3] & 0x30) >> 4;
+  if (ST == 3) return 0;                        // reserved
+  size_t Ttlm_bytes = (size_t)ST;
+  size_t Ptlm_bytes = (p[3] & 0x40) ? 4 : 2;
+  size_t num_tile_parts = (size_t)num_decompositions + 1;
+  if (Ltlm != 4 + num_tile_parts * (Ttlm_bytes + Ptlm_bytes)) return 0;
+  p += 4;
+
+  // The walk has checked that all Ltlm bytes are there.
   size_t cum = 0;
-  for (int i = 0; i <= target; ++i) {
-    if (p + per > end) return 0;
+  for (size_t i = 0; i < num_tile_parts - (size_t)level; ++i) {
     p += Ttlm_bytes;
     size_t ptlm = 0;
-    for (int b = 0; b < Ptlm_bytes; ++b) ptlm = (ptlm << 8) | p[b];
-    p += Ptlm_bytes;
+    for (size_t b = 0; b < Ptlm_bytes; ++b) ptlm = (ptlm << 8) | *p++;
     cum += ptlm;
   }
   return header_size + cum;
@@ -936,17 +939,17 @@ NB_MODULE(ojph_bindings, m) {
     // Under a single nb::gil_scoped_release it: aligned-reads the header, parses
     // the TLM to learn how many bytes ``level`` needs, aligned-reads exactly
     // those bytes into an aligned buffer (falling back to the whole codestream
-    // if the TLM is absent or the image has several tiles), writes the EOC marker, then decodes into ``out``. All I/O
-    // uses O_DIRECT-compatible aligned buffers/lengths when ``o_direct`` is set,
-    // so the caller's O_DIRECT fast path is preserved.
+    // when the TLM does not tell, or the image has several tiles), writes the
+    // EOC marker, then decodes into ``out``. All I/O uses O_DIRECT-compatible
+    // aligned buffers/lengths when ``o_direct`` is set, so the caller's O_DIRECT
+    // fast path is preserved.
     //
     // ``header`` holds the first bytes of this same codestream, as returned by
     // peek_j2c_fd with return_header, and takes the place of the first read.
     // The two are not compared: the header of another codestream gives that
-    // one's pixels, or an error.
-    // When it holds all that ``level`` needs, the file is not read. It is never
-    // written to, so threads can share it. When it does not hold the whole main
-    // header it is ignored.
+    // one's pixels, or an error. When it holds all that ``level`` needs, the
+    // file is not read. It is never written to, so threads can share it. When
+    // it does not hold the whole main header it is ignored.
     //
     // ``out`` must be a pre-allocated C-contiguous 2D array at the level shape
     // (use peek_j2c_fd with image_offset, cached per file). Returns the
@@ -990,7 +993,7 @@ NB_MODULE(ojph_bindings, m) {
                 aligned_buffer buf;
                 const ui8* first = nullptr;  // the caller's header, or buf
                 size_t have = 0;
-                if (holds_main_header(header_ptr, header_len)) {
+                if (walk_main_header(header_ptr, header_len).is_whole) {
                     first = header_ptr;
                     have = header_len;
                 } else {
