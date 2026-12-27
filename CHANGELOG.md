@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   codestream with a TLM marker segment, one tile-part for each tile and one
   tile more than it has decompositions. It now reads all tiled codestreams
   whole.
+- `peek_j2c_fd` returned a wrong size or image offset for a subsampled
+  component when the image reaches close to 2^32 on the reference grid.
 
 ## [0.12.0] - 2026-12-24
 

@@ -46,6 +46,12 @@ def _codestream(extent, image_offset, tile_size, tile_offset, subsampling):
         ((90, 130), (0, 0), (90, 130), (0, 0), 2, False),
         # The largest tile the marker segment can hold.
         ((90, 130), (10, 20), (2**32 - 1, 2**32 - 1), (0, 0), 1, False),
+        # Subsampled components of the largest images: rounding their size and
+        # their first sample up goes past 32 bits.
+        ((2**32 - 1, 2**32 - 1), (0, 0), (2**32 - 1, 2**32 - 1), (0, 0), 2, False),
+        ((2**32 - 1, 2**32 - 1), (0, 0), (2**31, 2**32 - 1), (0, 0), 255, True),
+        ((2**32 - 1, 2**32 - 1), (2**32 - 9, 2**32 - 5), (2**32 - 1, 2**32 - 1),
+         (0, 0), 3, False),
     ],
 )
 def test_peek_reports_the_tile_layout(

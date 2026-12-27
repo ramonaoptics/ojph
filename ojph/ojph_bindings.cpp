@@ -224,6 +224,11 @@ inline bool has_several_tiles(const param_siz& siz) {
          (ui64)origin.y + tile.h < extent.y;
 }
 
+// ceil(a / b), which ojph_div_ceil gets wrong when a + b - 1 is over 32 bits.
+inline ui32 div_ceil_u32(ui32 a, ui32 b) {
+  return (ui32)(((ui64)a + b - 1) / b);
+}
+
 // Parse the TLM marker segment out of an already-read main header to find how
 // many bytes of the codestream are needed to reconstruct ``level`` (number of
 // finest resolutions skipped). Returns 0 if the TLM is absent or inconsistent,
@@ -873,12 +878,13 @@ NB_MODULE(ojph_bindings, m) {
                         cs.read_headers(&mf);
                         nd = cs.access_cod().get_num_decompositions();
                         param_siz siz = cs.access_siz();
-                        h = siz.get_recon_height(0);
-                        w = siz.get_recon_width(0);
+                        point extent = siz.get_image_extent();
                         point origin = siz.get_image_offset();
                         point step = siz.get_downsampling(0);
-                        y0 = ojph_div_ceil(origin.y, step.y);
-                        x0 = ojph_div_ceil(origin.x, step.x);
+                        y0 = div_ceil_u32(origin.y, step.y);
+                        x0 = div_ceil_u32(origin.x, step.x);
+                        h = div_ceil_u32(extent.y, step.y) - y0;
+                        w = div_ceil_u32(extent.x, step.x) - x0;
                         tile = siz.get_tile_size();
                         tile_origin = siz.get_tile_offset();
                         is_tiled = has_several_tiles(siz);
