@@ -1,8 +1,11 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <cstdlib>
@@ -121,6 +124,11 @@ inline void aligned_free(void* p) {
 #endif
 }
 
+struct aligned_deleter {
+  void operator()(ui8* p) const { aligned_free(p); }
+};
+using aligned_buffer = std::unique_ptr<ui8[], aligned_deleter>;
+
 // The buffer read_j2c_fd_into reads a codestream into, kept for the thread's
 // next read: a fresh allocation of a few megabytes comes from the kernel as
 // new pages, a page fault for every 4 KB, which costs more than the read.
@@ -135,7 +143,7 @@ struct read_buffer {
 
 thread_local read_buffer kept_read_buffer;
 
-// A buffer of at least size bytes, given back with release_read_buffer.
+// A buffer of at least size bytes, to hold in an acquired_buffer.
 inline ui8* acquire_read_buffer(size_t size) {
   read_buffer& kept = kept_read_buffer;
   if (size <= kept.size)
@@ -149,10 +157,13 @@ inline ui8* acquire_read_buffer(size_t size) {
   return p;
 }
 
-inline void release_read_buffer(ui8* p) {
-  if (p != kept_read_buffer.data)
-    aligned_free(p);
-}
+struct read_buffer_releaser {
+  void operator()(ui8* p) const {
+    if (p != kept_read_buffer.data)
+      aligned_free(p);
+  }
+};
+using acquired_buffer = std::unique_ptr<ui8[], read_buffer_releaser>;
 
 // pread the full [offset, offset+count) region (looping over short reads for a
 // regular fd). For an O_DIRECT fd the caller passes an aligned buf/count/offset
@@ -184,48 +195,129 @@ inline int64_t pread_region(int fd, void* buf, size_t count, int64_t offset,
 #endif
 }
 
-// Parse the TLM marker segment out of an already-read main header to find how
-// many bytes of the codestream are needed to reconstruct ``level`` (number of
-// finest resolutions skipped). Returns 0 if the TLM is absent or inconsistent,
-// in which case the caller reads the whole tile. Assumes RLCP with one tile-part
-// per resolution.
+// What a walk over the marker segments of a main header finds. A search for
+// the marker of a segment is not enough: a COM segment can hold any bytes.
+struct main_header_info {
+  bool is_whole = false;     // from the SOC marker to the first SOT marker
+  size_t num_tlm = 0;        // number of TLM marker segments
+  const ui8* tlm = nullptr;  // the first one, after its marker
+};
+
+inline main_header_info walk_main_header(const ui8* data, size_t size) {
+  main_header_info info;
+  if (size < 2 || data[0] != 0xFF || data[1] != 0x4F)
+    return info;
+  size_t pos = 2;
+  while (size - pos >= 2) {
+    if (data[pos] != 0xFF)
+      return info;
+    if (data[pos + 1] == 0x90) {
+      info.is_whole = true;
+      return info;
+    }
+    if (size - pos < 4)
+      return info;
+    // The length counts its own two bytes, but not the marker.
+    size_t length = ((size_t)data[pos + 2] << 8) | data[pos + 3];
+    if (length < 2 || size - pos - 2 < length)
+      return info;
+    if (data[pos + 1] == 0x55 && info.num_tlm++ == 0)
+      info.tlm = data + pos + 2;
+    pos += 2 + length;
+  }
+  return info;
+}
+
+// True when the image has more than one tile. The first tile holds the image's
+// first sample, so it is the only tile when it reaches (Xsiz, Ysiz).
+inline bool has_several_tiles(const param_siz& siz) {
+  ojph::size tile = siz.get_tile_size();
+  point origin = siz.get_tile_offset();
+  point extent = siz.get_image_extent();
+  return (ui64)origin.x + tile.w < extent.x ||
+         (ui64)origin.y + tile.h < extent.y;
+}
+
+// ceil(a / b), which ojph_div_ceil gets wrong when a + b - 1 is over 32 bits.
+inline ui32 div_ceil_u32(ui32 a, ui32 b) {
+  return (ui32)(((ui64)a + b - 1) / b);
+}
+
+// Find in the TLM marker segment (ISO/IEC 15444-1, A.7.1) of an already-read
+// main header how many bytes of the codestream are needed to reconstruct
+// ``level`` (number of finest resolutions skipped). Returns 0 when that is all
+// of them or not known, in which case the caller reads the whole codestream.
+// Assumes one tile, with one tile-part for each resolution, lowest first.
+// ``header_size`` ends after the first SOT marker.
 inline size_t tlm_bytes_to_read(const ui8* buf, size_t header_size,
                                 ui32 num_decompositions, int level) {
-  size_t search = header_size < 200 ? header_size : 200;
-  size_t idx = SIZE_MAX;
-  for (size_t i = 0; i + 1 < search; ++i)
-    if (buf[i] == 0xFF && buf[i + 1] == 0x55) { idx = i; break; }
-  if (idx == SIZE_MAX) return 0;
-
-  const ui8* p = buf + idx + 2;                 // past the 0xFF55 marker
-  ui32 Ltlm = ((ui32)p[0] << 8) | p[1]; p += 2; // segment length
-  p += 1;                                       // Ztlm
-  ui8 Stlm = p[0]; p += 1;
-  int ST = (Stlm & 0x30) >> 4;
-  int Ttlm_bytes = (ST == 0) ? 0 : (ST == 1 ? 1 : 2);
-  int SP = (Stlm & 0x40) >> 6;
-  int Ptlm_bytes = (SP == 0) ? 2 : 4;
-  int per = Ttlm_bytes + Ptlm_bytes;
-  if (per == 0) return 0;
-  int num_tile_parts = (int)(Ltlm - 4) / per;
-  if (num_tile_parts != (int)num_decompositions + 1) return 0;
-
-  if (level < 0) level = 0;
+  if (level <= 0) return 0;
   if (level > (int)num_decompositions) level = (int)num_decompositions;
-  int target = num_tile_parts - 1 - level;      // cumulative index for this level
 
-  // Guard against reading past what we actually have in the header buffer.
-  const ui8* end = buf + header_size;
+  main_header_info info = walk_main_header(buf, header_size);
+  // Several segments share out the tile-parts between them.
+  if (!info.is_whole || info.num_tlm != 1) return 0;
+
+  const ui8* p = info.tlm;
+  size_t Ltlm = ((size_t)p[0] << 8) | p[1];     // Ltlm, Ztlm and Stlm: 4 bytes
+  if (Ltlm < 4) return 0;
+  int ST = (p[3] & 0x30) >> 4;
+  if (ST == 3) return 0;                        // reserved
+  size_t Ttlm_bytes = (size_t)ST;
+  size_t Ptlm_bytes = (p[3] & 0x40) ? 4 : 2;
+  size_t num_tile_parts = (size_t)num_decompositions + 1;
+  if (Ltlm != 4 + num_tile_parts * (Ttlm_bytes + Ptlm_bytes)) return 0;
+  p += 4;
+
+  // The walk has checked that all Ltlm bytes are there.
   size_t cum = 0;
-  for (int i = 0; i <= target; ++i) {
-    if (p + per > end) return 0;
+  for (size_t i = 0; i < num_tile_parts - (size_t)level; ++i) {
     p += Ttlm_bytes;
     size_t ptlm = 0;
-    for (int b = 0; b < Ptlm_bytes; ++b) ptlm = (ptlm << 8) | p[b];
-    p += Ptlm_bytes;
+    for (size_t b = 0; b < Ptlm_bytes; ++b) ptlm = (ptlm << 8) | *p++;
     cum += ptlm;
   }
   return header_size + cum;
+}
+
+// True when the tile-parts in buf[header_size - 2, size - 2), the ones that
+// tlm_bytes_to_read chose, are the first ``count`` of tile 0 and none is empty.
+//
+// The number of tile-parts does not tell where the tile is divided. But a
+// tile-part holds whole packets, so ``count`` tile-parts that are not empty
+// hold at least ``count`` packets. With one precinct in each of the lowest
+// ``count`` resolutions, one layer, one component and a progression that goes
+// through the resolutions first, those packets hold these resolutions. With
+// more precincts the division at resolutions is still assumed.
+inline bool tile_parts_hold_level(const ui8* buf, size_t header_size,
+                                  size_t size, size_t count) {
+  size_t pos = header_size - 2, end = size - 2;
+  for (size_t i = 0; i < count; ++i) {
+    // SOT, Lsot, Isot, Psot, TPsot, TNsot (ISO/IEC 15444-1, A.4.2), then SOD.
+    if (end - pos < 14)
+      return false;
+    const ui8* p = buf + pos;
+    size_t Psot = ((size_t)p[6] << 24) | ((size_t)p[7] << 16)
+                | ((size_t)p[8] << 8) | p[9];
+    if (p[0] != 0xFF || p[1] != 0x90 || p[4] != 0 || p[5] != 0 || p[10] != i
+        || Psot > end - pos)
+      return false;
+    // Other marker segments can come before SOD.
+    size_t head = 12;
+    while (true) {
+      if (head + 2 > Psot || p[head] != 0xFF)
+        return false;
+      if (p[head + 1] == 0x93)
+        break;
+      if (head + 4 > Psot)
+        return false;
+      head += 2 + (((size_t)p[head + 2] << 8) | p[head + 3]);
+    }
+    if (head + 2 >= Psot)
+      return false;  // no packet
+    pos += Psot;
+  }
+  return pos == end;
 }
 
 // True when codestream::pull_into can write a row straight into the output:
@@ -792,14 +884,27 @@ NB_MODULE(ojph_bindings, m) {
     // samples of a resolution level by these coordinates, so level r has
     // ceil((y0 + height) / 2^r) - ceil(y0 / 2^r) rows, and its sample k is at
     // row 2^r * (ceil(y0 / 2^r) + k) - y0 of the image.
+    // With ``tile_layout`` the tuple also ends with (tile_height, tile_width,
+    // tile_y0, tile_x0, is_tiled): YTsiz, XTsiz, YTOsiz and XTOsiz on the
+    // reference grid (ISO/IEC 15444-1 A.5.1), and whether the image has more
+    // than one tile.
+    // With ``return_header`` the last item is a uint8 array of the bytes that
+    // were read, at most the first 64 KiB of the codestream, to pass to
+    // read_j2c_fd_into as ``header``.
     // GIL-free apart from argument marshalling. Callers should cache the result
     // per (device, inode, offset); the codestream header never changes.
     // -----------------------------------------------------------------------
     m.def("peek_j2c_fd",
         [](int fd, int64_t offset, int64_t nbytes, bool o_direct,
-           bool image_offset) -> nb::tuple {
+           bool image_offset, bool tile_layout,
+           bool return_header) -> nb::tuple {
             constexpr size_t PEEK = 65536;
             ui32 nd = 0, h = 0, w = 0, y0 = 0, x0 = 0;
+            ojph::size tile;
+            point tile_origin;
+            bool is_tiled = false;
+            aligned_buffer buf;
+            size_t have = 0;
             bool ok = false;
             {
                 nb::gil_scoped_release release;
@@ -807,36 +912,65 @@ NB_MODULE(ojph_bindings, m) {
                 if ((size_t)nbytes < want)
                     want = o_direct ? round_up((size_t)nbytes, OJPH_READ_ALIGN)
                                     : (size_t)nbytes;
-                ui8* buf = (ui8*)aligned_read_alloc(want);
+                buf.reset((ui8*)aligned_read_alloc(want));
                 if (buf) {
-                    int64_t got = pread_region(fd, buf, want, offset, o_direct);
+                    int64_t got =
+                        pread_region(fd, buf.get(), want, offset, o_direct);
                     if (got > 0) {
+                        have = (size_t)got;
                         mem_infile mf;
-                        mf.open(buf, (size_t)got);
+                        mf.open(buf.get(), have);
                         codestream cs;
                         cs.read_headers(&mf);
                         nd = cs.access_cod().get_num_decompositions();
                         param_siz siz = cs.access_siz();
-                        h = siz.get_recon_height(0);
-                        w = siz.get_recon_width(0);
+                        point extent = siz.get_image_extent();
                         point origin = siz.get_image_offset();
                         point step = siz.get_downsampling(0);
-                        y0 = ojph_div_ceil(origin.y, step.y);
-                        x0 = ojph_div_ceil(origin.x, step.x);
+                        y0 = div_ceil_u32(origin.y, step.y);
+                        x0 = div_ceil_u32(origin.x, step.x);
+                        h = div_ceil_u32(extent.y, step.y) - y0;
+                        w = div_ceil_u32(extent.x, step.x) - x0;
+                        tile = siz.get_tile_size();
+                        tile_origin = siz.get_tile_offset();
+                        is_tiled = has_several_tiles(siz);
                         cs.close();
                         ok = true;
                     }
-                    aligned_free(buf);
                 }
             }
             if (!ok)
                 throw nb::value_error("peek_j2c_fd: failed to read codestream header");
-            if (image_offset)
-                return nb::make_tuple(nd, h, w, y0, x0);
-            return nb::make_tuple(nd, h, w);
+            nb::list result;
+            result.append(nd);
+            result.append(h);
+            result.append(w);
+            if (image_offset) {
+                result.append(y0);
+                result.append(x0);
+            }
+            if (tile_layout) {
+                result.append(tile.h);
+                result.append(tile.w);
+                result.append(tile_origin.y);
+                result.append(tile_origin.x);
+                result.append(is_tiled);
+            }
+            if (return_header) {
+                // An aligned read can go past the end of the codestream.
+                if (have > (size_t)nbytes)
+                    have = (size_t)nbytes;
+                ui8* data = buf.get();
+                nb::capsule owner(data, [](void* p) noexcept { aligned_free(p); });
+                buf.release();
+                result.append(nb::cast(
+                    nb::ndarray<nb::numpy, ui8, nb::ndim<1>>(data, {have}, owner)));
+            }
+            return nb::tuple(result);
         },
         nb::arg("fd"), nb::arg("offset"), nb::arg("nbytes"),
-        nb::arg("o_direct") = false, nb::arg("image_offset") = false);
+        nb::arg("o_direct") = false, nb::arg("image_offset") = false,
+        nb::arg("tile_layout") = false, nb::arg("return_header") = false);
 
     // -----------------------------------------------------------------------
     // read_j2c_fd_into: the whole reduced-resolution read for one codestream,
@@ -844,10 +978,22 @@ NB_MODULE(ojph_bindings, m) {
     //
     // Under a single nb::gil_scoped_release it: aligned-reads the header, parses
     // the TLM to learn how many bytes ``level`` needs, aligned-reads exactly
-    // those bytes into an aligned buffer (falling back to the whole tile if the
-    // TLM is absent), writes the EOC marker, then decodes into ``out``. All I/O
-    // uses O_DIRECT-compatible aligned buffers/lengths when ``o_direct`` is set,
-    // so the caller's O_DIRECT fast path is preserved.
+    // those bytes into an aligned buffer (falling back to the whole codestream
+    // when the TLM does not tell, or the image has several tiles), writes the
+    // EOC marker, then decodes into ``out``. All I/O uses O_DIRECT-compatible
+    // aligned buffers/lengths when ``o_direct`` is set, so the caller's O_DIRECT
+    // fast path is preserved.
+    //
+    // ``header`` holds the first bytes of this same codestream, as returned by
+    // peek_j2c_fd with return_header, and takes the place of the first read.
+    // The two are not compared: the header of another codestream gives that
+    // one's pixels, or an error. When it holds all that ``level`` needs, the
+    // file is not read. It is never written to, so threads can share it. When
+    // it does not hold the whole main header it is ignored.
+    //
+    // A codestream with one tile and num_decompositions + 1 tile-parts is taken
+    // to be divided at resolutions. A division elsewhere is found out, and the
+    // codestream read whole, except when a resolution has several precincts.
     //
     // ``out`` must be a pre-allocated C-contiguous 2D array at the level shape
     // (use peek_j2c_fd with image_offset, cached per file). Returns the
@@ -855,7 +1001,9 @@ NB_MODULE(ojph_bindings, m) {
     // -----------------------------------------------------------------------
     m.def("read_j2c_fd_into",
         [](int fd, int64_t offset, int64_t nbytes, any_array out, int level,
-           nb::object min_val_obj, nb::object max_val_obj, bool o_direct)
+           nb::object min_val_obj, nb::object max_val_obj, bool o_direct,
+           std::optional<nb::ndarray<const ui8, nb::ndim<1>, nb::c_contig,
+                                     nb::device::cpu>> header)
             -> std::pair<ui32, ui32> {
             if (out.ndim() != 2)
                 throw nb::value_error("out must be 2-dimensional (single component)");
@@ -871,6 +1019,8 @@ NB_MODULE(ojph_bindings, m) {
             bool do_clip = !min_val_obj.is_none() && !max_val_obj.is_none();
             si32 min_val = do_clip ? nb::cast<si32>(min_val_obj) : 0;
             si32 max_val = do_clip ? nb::cast<si32>(max_val_obj) : 0;
+            const ui8* header_ptr = header ? header->data() : nullptr;
+            size_t header_len = header ? header->size() : 0;
 
             ui32 h = 0, w = 0;
             const char* err = nullptr;
@@ -883,92 +1033,136 @@ NB_MODULE(ojph_bindings, m) {
                 // codestream parsed here is reused to decode when the data fits.
                 constexpr size_t INITIAL = 65536;
                 size_t cap = (size_t)nbytes;
-                size_t first_len = INITIAL < cap ? INITIAL : cap;
-                if (o_direct) first_len = round_up(first_len, OJPH_READ_ALIGN);
-                ui8* buf = (ui8*)aligned_read_alloc(first_len + OJPH_READ_ALIGN);
-                if (!buf) {
-                    err = "read_j2c_fd_into: allocation failed";
+                if (header_len > cap) header_len = cap;
+                aligned_buffer buf;
+                const ui8* first = nullptr;  // the caller's header, or buf
+                size_t have = 0;
+                if (walk_main_header(header_ptr, header_len).is_whole) {
+                    first = header_ptr;
+                    have = header_len;
                 } else {
-                    int64_t got = pread_region(fd, buf, first_len, offset, o_direct);
-                    if (got <= 0) {
-                        err = "read_j2c_fd_into: short read";
-                        aligned_free(buf);
+                    size_t first_len = INITIAL < cap ? INITIAL : cap;
+                    if (o_direct) first_len = round_up(first_len, OJPH_READ_ALIGN);
+                    buf.reset((ui8*)aligned_read_alloc(first_len + OJPH_READ_ALIGN));
+                    if (!buf) {
+                        err = "read_j2c_fd_into: allocation failed";
                     } else {
-                        size_t have = (size_t)got;
-                        mem_infile mf;
-                        mf.open(buf, have);
-                        codestream cs;
-                        cs.read_headers(&mf);
-                        ui32 nd = cs.access_cod().get_num_decompositions();
-                        size_t header_size = (size_t)mf.tell();
-                        size_t bytes_to_read =
-                            tlm_bytes_to_read(buf, header_size, nd, level);
-                        if (bytes_to_read == 0 || bytes_to_read > cap)
-                            bytes_to_read = cap;  // no/!TLM -> whole tile
+                        int64_t got = pread_region(fd, buf.get(), first_len,
+                                                   offset, o_direct);
+                        if (got <= 0) {
+                            err = "read_j2c_fd_into: short read";
+                        } else {
+                            first = buf.get();
+                            have = (size_t)got;
+                        }
+                    }
+                }
+                if (first) {
+                    mem_infile mf;
+                    mf.open(first, have);
+                    codestream cs;
+                    cs.read_headers(&mf);
+                    ui32 nd = cs.access_cod().get_num_decompositions();
+                    size_t header_size = (size_t)mf.tell();
+                    // The bytes of a level come first in each tile, not in
+                    // the codestream, so several tiles are read whole.
+                    // So are the progressions that go through positions or
+                    // components first: PCRL (3) and CPRL (4), A.6.1.
+                    size_t bytes_to_read = has_several_tiles(cs.access_siz())
+                            || cs.access_cod().get_progression_order() > 2
+                        ? 0 : tlm_bytes_to_read(first, header_size, nd, level);
+                    if (bytes_to_read == 0 || bytes_to_read > cap)
+                        bytes_to_read = cap;  // read it whole
+                    // Checked once the tile-parts are in memory.
+                    size_t num_tile_parts = (size_t)nd + 1 - (size_t)level;
+                    if (bytes_to_read < cap && bytes_to_read <= have
+                        && !tile_parts_hold_level(first, header_size,
+                                                  bytes_to_read, num_tile_parts))
+                        bytes_to_read = cap;
 
-                        if (bytes_to_read <= have) {
-                            // Fast path: needed bytes are already in buf. Reuse
-                            // the codestream we just parsed -- no second read,
-                            // no second read_headers.
-                            buf[bytes_to_read - 2] = 0xFF;
-                            buf[bytes_to_read - 1] = 0xD9;
-                            cs.restrict_input_resolution((ui32)level, (ui32)level);
-                            param_siz siz = cs.access_siz();
+                    if (bytes_to_read <= have) {
+                        // Fast path: the needed bytes are already in memory.
+                        // Reuse the codestream we just parsed -- no second
+                        // read, no second read_headers.
+                        if (!buf) {
+                            // They are the caller's, and the EOC marker
+                            // goes into them: continue in a copy.
+                            buf.reset((ui8*)aligned_read_alloc(bytes_to_read));
+                            if (!buf) throw std::bad_alloc();
+                            memcpy(buf.get(), first, bytes_to_read);
+                            mf.close();
+                            mf.open(buf.get(), bytes_to_read);
+                            mf.seek((si64)header_size,
+                                    infile_base::OJPH_SEEK_SET);
+                        }
+                        buf[bytes_to_read - 2] = 0xFF;
+                        buf[bytes_to_read - 1] = 0xD9;
+                        cs.restrict_input_resolution((ui32)level, (ui32)level);
+                        param_siz siz = cs.access_siz();
+                        h = siz.get_recon_height(0);
+                        w = siz.get_recon_width(0);
+                        if ((size_t)h != out_rows || (size_t)w != out_cols)
+                            err = "out shape does not match decoded level shape";
+                        else {
+                            cs.create();
+                            pull_single_component_into(
+                                cs, out_ptr, out_rows, out_cols, row_stride,
+                                element_size, is_unsigned, do_clip,
+                                min_val, max_val);
+                        }
+                        cs.close();
+                    } else {
+                        // Shallow level: read the full extent this level
+                        // needs into a fresh buffer, then decode.
+                        cs.close();
+                        buf.reset();
+                        acquired_buffer dbuf;
+                        auto read_extent = [&]() {
+                            size_t read_len = o_direct
+                                ? round_up(bytes_to_read, OJPH_READ_ALIGN)
+                                : bytes_to_read;
+                            dbuf.reset();
+                            dbuf.reset(
+                                acquire_read_buffer(read_len + OJPH_READ_ALIGN));
+                            if (!dbuf) {
+                                err = "read_j2c_fd_into: allocation failed";
+                                return;
+                            }
+                            int64_t g2 = pread_region(fd, dbuf.get(), read_len,
+                                                      offset, o_direct);
+                            if (g2 < (int64_t)bytes_to_read)
+                                err = "read_j2c_fd_into: short read";
+                        };
+                        read_extent();
+                        if (!err && bytes_to_read < cap
+                            && !tile_parts_hold_level(dbuf.get(), header_size,
+                                                      bytes_to_read,
+                                                      num_tile_parts)) {
+                            bytes_to_read = cap;
+                            read_extent();
+                        }
+                        if (!err) {
+                            dbuf[bytes_to_read - 2] = 0xFF;
+                            dbuf[bytes_to_read - 1] = 0xD9;
+                            mem_infile mf2;
+                            mf2.open(dbuf.get(), bytes_to_read);
+                            codestream cs2;
+                            cs2.read_headers(&mf2);
+                            cs2.restrict_input_resolution((ui32)level,
+                                                          (ui32)level);
+                            param_siz siz = cs2.access_siz();
                             h = siz.get_recon_height(0);
                             w = siz.get_recon_width(0);
                             if ((size_t)h != out_rows || (size_t)w != out_cols)
                                 err = "out shape does not match decoded level shape";
                             else {
-                                cs.create();
+                                cs2.create();
                                 pull_single_component_into(
-                                    cs, out_ptr, out_rows, out_cols, row_stride,
-                                    element_size, is_unsigned, do_clip,
-                                    min_val, max_val);
+                                    cs2, out_ptr, out_rows, out_cols,
+                                    row_stride, element_size, is_unsigned,
+                                    do_clip, min_val, max_val);
                             }
-                            cs.close();
-                            aligned_free(buf);
-                        } else {
-                            // Shallow level: read the full extent this level
-                            // needs into a fresh buffer, then decode.
-                            cs.close();
-                            aligned_free(buf);
-                            size_t read_len = o_direct
-                                ? round_up(bytes_to_read, OJPH_READ_ALIGN)
-                                : bytes_to_read;
-                            ui8* dbuf =
-                                acquire_read_buffer(read_len + OJPH_READ_ALIGN);
-                            if (!dbuf) {
-                                err = "read_j2c_fd_into: allocation failed";
-                            } else {
-                                int64_t g2 = pread_region(fd, dbuf, read_len,
-                                                          offset, o_direct);
-                                if (g2 < (int64_t)bytes_to_read) {
-                                    err = "read_j2c_fd_into: short read";
-                                } else {
-                                    dbuf[bytes_to_read - 2] = 0xFF;
-                                    dbuf[bytes_to_read - 1] = 0xD9;
-                                    mem_infile mf2;
-                                    mf2.open(dbuf, bytes_to_read);
-                                    codestream cs2;
-                                    cs2.read_headers(&mf2);
-                                    cs2.restrict_input_resolution((ui32)level,
-                                                                  (ui32)level);
-                                    param_siz siz = cs2.access_siz();
-                                    h = siz.get_recon_height(0);
-                                    w = siz.get_recon_width(0);
-                                    if ((size_t)h != out_rows || (size_t)w != out_cols)
-                                        err = "out shape does not match decoded level shape";
-                                    else {
-                                        cs2.create();
-                                        pull_single_component_into(
-                                            cs2, out_ptr, out_rows, out_cols,
-                                            row_stride, element_size, is_unsigned,
-                                            do_clip, min_val, max_val);
-                                    }
-                                    cs2.close();
-                                }
-                                release_read_buffer(dbuf);
-                            }
+                            cs2.close();
                         }
                     }
                 }
@@ -979,7 +1173,8 @@ NB_MODULE(ojph_bindings, m) {
         },
         nb::arg("fd"), nb::arg("offset"), nb::arg("nbytes"), nb::arg("out"),
         nb::arg("level"), nb::arg("min_val") = nb::none(),
-        nb::arg("max_val") = nb::none(), nb::arg("o_direct") = false);
+        nb::arg("max_val") = nb::none(), nb::arg("o_direct") = false,
+        nb::arg("header").noconvert() = nb::none());
 
     nb::class_<point>(m, "Point")
         .def(nb::init<ui32, ui32>(), nb::arg("x") = 0, nb::arg("y") = 0)  // Constructor with default args

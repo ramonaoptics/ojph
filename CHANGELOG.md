@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- `peek_j2c_fd` takes `tile_layout=True` to also return `tile_height,
+  tile_width, tile_y0, tile_x0, is_tiled`: the tile size and tile offset of
+  the SIZ marker segment (ISO/IEC 15444-1, A.5.1), on the reference grid, and
+  whether the image has more than one tile. The default return value is
+  unchanged.
+- `peek_j2c_fd` takes `return_header=True` to also return the bytes it read,
+  and `read_j2c_fd_into` takes them as `header` in place of its first read.
+  When they hold all that the level needs, the file is not read again. The
+  array is not modified, so it can serve several levels and threads.
+  `header` must come from the same codestream. This is not checked: the header
+  of another file can give that file's pixels without an error.
+- `read_j2c_fd_into` returned wrong pixels at reduced levels for a tiled
+  codestream with a TLM marker segment, one tile-part for each tile and one
+  tile more than it has decompositions. It now reads all tiled codestreams
+  whole.
+- `read_j2c_fd_into` could return wrong pixels, or raise an error, when a
+  comment in the main header held the bytes of a TLM marker. It now walks the
+  marker segments, and also finds a TLM marker segment behind a long comment.
+- `read_j2c_fd_into` returned wrong pixels when the tile-part lengths were
+  spread over several TLM marker segments. It now reads such a codestream
+  whole.
+- `read_j2c_fd_into` now reads the codestream whole at level 0 also when it
+  has a TLM marker segment, so an `nbytes` that goes past the end of the file
+  raises "short read" there, as it did without one.
+- `read_j2c_fd_into` returned wrong pixels at reduced levels for a codestream
+  with one tile and `num_decompositions + 1` tile-parts that are not divided at
+  resolutions. It now finds this out and reads the codestream whole, except
+  when a resolution has several precincts: then the division at resolutions is
+  still assumed.
+- `peek_j2c_fd` returned a wrong size or image offset for a subsampled
+  component when the image reaches close to 2^32 on the reference grid.
+- `read_j2c_fd_into` leaked its buffer when decoding failed on a read of more
+  than 64 MiB.
+
 ## [0.12.0] - 2026-12-24
 
 - Three fixes in the encoder, with the vendored OpenJPH fork 1.2.3. Decoding
