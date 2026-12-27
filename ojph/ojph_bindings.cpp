@@ -792,14 +792,22 @@ NB_MODULE(ojph_bindings, m) {
     // samples of a resolution level by these coordinates, so level r has
     // ceil((y0 + height) / 2^r) - ceil(y0 / 2^r) rows, and its sample k is at
     // row 2^r * (ceil(y0 / 2^r) + k) - y0 of the image.
+    // With ``tile_layout`` the tuple also ends with (tile_height, tile_width,
+    // tile_y0, tile_x0, is_tiled): YTsiz, XTsiz, YTOsiz and XTOsiz on the
+    // reference grid (ISO/IEC 15444-1 A.5.1), and whether the image has more
+    // than one tile. The first tile holds the image's first sample, so it is
+    // the only tile when it reaches (Xsiz, Ysiz).
     // GIL-free apart from argument marshalling. Callers should cache the result
     // per (device, inode, offset); the codestream header never changes.
     // -----------------------------------------------------------------------
     m.def("peek_j2c_fd",
         [](int fd, int64_t offset, int64_t nbytes, bool o_direct,
-           bool image_offset) -> nb::tuple {
+           bool image_offset, bool tile_layout) -> nb::tuple {
             constexpr size_t PEEK = 65536;
             ui32 nd = 0, h = 0, w = 0, y0 = 0, x0 = 0;
+            ojph::size tile;
+            point tile_origin;
+            bool is_tiled = false;
             bool ok = false;
             {
                 nb::gil_scoped_release release;
@@ -823,6 +831,12 @@ NB_MODULE(ojph_bindings, m) {
                         point step = siz.get_downsampling(0);
                         y0 = ojph_div_ceil(origin.y, step.y);
                         x0 = ojph_div_ceil(origin.x, step.x);
+                        tile = siz.get_tile_size();
+                        tile_origin = siz.get_tile_offset();
+                        point extent = siz.get_image_extent();
+                        is_tiled =
+                            (ui64)tile_origin.x + tile.w < extent.x ||
+                            (ui64)tile_origin.y + tile.h < extent.y;
                         cs.close();
                         ok = true;
                     }
@@ -831,12 +845,26 @@ NB_MODULE(ojph_bindings, m) {
             }
             if (!ok)
                 throw nb::value_error("peek_j2c_fd: failed to read codestream header");
-            if (image_offset)
-                return nb::make_tuple(nd, h, w, y0, x0);
-            return nb::make_tuple(nd, h, w);
+            nb::list result;
+            result.append(nd);
+            result.append(h);
+            result.append(w);
+            if (image_offset) {
+                result.append(y0);
+                result.append(x0);
+            }
+            if (tile_layout) {
+                result.append(tile.h);
+                result.append(tile.w);
+                result.append(tile_origin.y);
+                result.append(tile_origin.x);
+                result.append(is_tiled);
+            }
+            return nb::tuple(result);
         },
         nb::arg("fd"), nb::arg("offset"), nb::arg("nbytes"),
-        nb::arg("o_direct") = false, nb::arg("image_offset") = false);
+        nb::arg("o_direct") = false, nb::arg("image_offset") = false,
+        nb::arg("tile_layout") = false);
 
     // -----------------------------------------------------------------------
     // read_j2c_fd_into: the whole reduced-resolution read for one codestream,

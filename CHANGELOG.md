@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- `peek_j2c_fd` takes `tile_layout=True` to also return `tile_height,
+  tile_width, tile_y0, tile_x0, is_tiled`: the tile size and tile offset of
+  the SIZ marker segment (ISO/IEC 15444-1, A.5.1), on the reference grid, and
+  whether the image has more than one tile. The default return value is
+  unchanged.
+
 ## [0.12.0] - 2026-12-24
 
 - Three fixes in the encoder, with the vendored OpenJPH fork 1.2.3. Decoding
