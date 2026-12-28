@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- Updated the vendored OpenJPH fork to `ojph-1.2.4`. Its decoder did not follow
+  ISO/IEC 15444-1, 15444-2 and 15444-15 for some rare codestreams and returned
+  wrong samples without an error: irreversible bands of more than 30 bit-planes,
+  codeblocks that need more than 30 bits and have more than one coding pass,
+  colour-transformed components with very different numbers of bit-planes, QCD
+  and QCC marker segments in tile-part headers, and some ATK wavelet kernels.
+  These cases now decode correctly, or raise an error if the samples do not fit
+  in 64 bits. Irreversible files in which an older encoder stored quantization
+  exponents above 31 modulo 32 now raise an error, because they cannot be
+  decoded correctly; many of them were read with wrong samples before. For some
+  codestreams the decoder also wrote past the end of an internal buffer; this is
+  fixed too. We recommend the update.
+- Reading a codestream into an array with more rows than it has, with the
+  low-level `Codestream.pull_all_components`, raises `ValueError`. Before, it
+  did not return.
+
 ## [0.13.0] - 2026-12-27
 
 - `peek_j2c_fd` takes `tile_layout=True` to also return `tile_height,

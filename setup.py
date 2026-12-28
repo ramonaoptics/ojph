@@ -88,7 +88,7 @@ def _system_libojph():
             text=True).stdout
 
     version = query('--modversion').strip()
-    minimum = '1.2.0'
+    minimum = '1.2.4'
     if subprocess.run([pkg_config, f'--atleast-version={minimum}', 'ojph']).returncode:
         raise RuntimeError(
             f'OJPH_SYSTEM_LIBOJPH=1 needs libojph {minimum} or newer; '
