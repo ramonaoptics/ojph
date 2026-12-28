@@ -338,6 +338,12 @@ inline bool rows_pull_into(size_t element_size, bool is_unsigned,
   return min_val == low && max_val == high;
 }
 
+// codestream::pull returns NULL, and pull_into false, when the component whose
+// turn it is has no row left.
+[[noreturn]] inline void throw_no_row_left() {
+  throw nb::value_error("The codestream has fewer rows than the output");
+}
+
 // Pull every decoded line of a single component into a 2D output buffer, with
 // optional clipping. Shared by read_j2c_into and read_j2c_fd_into. Must be
 // called with the GIL released.
@@ -349,12 +355,15 @@ inline void pull_single_component_into(
   if (rows_pull_into(element_size, is_unsigned, element_size, do_clip,
                      min_val, max_val)) {
     for (size_t r = 0; r < rows; ++r)
-      cs.pull_into(out_ptr + r * row_stride, (ui32)element_size,
-                   !is_unsigned, comp);
+      if (!cs.pull_into(out_ptr + r * row_stride, (ui32)element_size,
+                        !is_unsigned, comp))
+        throw_no_row_left();
     return;
   }
   for (size_t r = 0; r < rows; ++r) {
     line_buf* line = cs.pull(comp);
+    if (line == nullptr)
+      throw_no_row_left();
     const si32* ld = line->i32;
     char* dst = out_ptr + r * row_stride;
     if (element_size == 1) {
@@ -729,9 +738,10 @@ NB_MODULE(ojph_bindings, m) {
                      char* base = static_cast<char*>(output.data());
                      ui32 comp = 0;
                      for (size_t h = 0; h < height; ++h)
-                         self.pull_into(base + h * row_stride,
-                                        (ui32)element_size, !is_unsigned,
-                                        comp);
+                         if (!self.pull_into(base + h * row_stride,
+                                             (ui32)element_size, !is_unsigned,
+                                             comp))
+                             throw_no_row_left();
                      return;
                  }
                  {
@@ -746,6 +756,8 @@ NB_MODULE(ojph_bindings, m) {
                      for (size_t pulled = 0; pulled < line_count; ++pulled) {
                          ui32 c = 0;
                          line_buf* line = self.pull(c);
+                         if (line == nullptr)
+                             throw_no_row_left();
                          if (c >= num_components || next_row[c] >= height) {
                              err = "Unexpected component order";
                              break;
